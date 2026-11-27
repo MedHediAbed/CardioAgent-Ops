@@ -24,9 +24,7 @@ class GraphState(TypedDict, total=False):
 
 
 def _patient_text(request: AnalysisRequest) -> str:
-    if request.patient is None:
-        return "non fourni"
-    return request.patient.model_dump_json(indent=2)
+    return request.patient or "non fourni"
 
 
 def _context_text(citations: list[Citation]) -> str:
@@ -44,7 +42,7 @@ def build_graph(llm=chat_structured, search=search_guidelines):
         req = state["request"]
         user = prompts.ANALYST_USER.format(
             label=req.audio.label,
-            probability=req.audio.probability,
+            probability=req.audio.probability_abnormal,
             duration=req.audio.duration_s or "inconnue",
             patient=_patient_text(req),
         )

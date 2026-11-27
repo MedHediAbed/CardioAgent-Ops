@@ -6,13 +6,17 @@ from fastapi import FastAPI, HTTPException
 
 import config
 from agents.graph import run_pipeline
-from agents.schemas import AnalysisRequest, FinalReport
+from agents.schemas import AnalysisRequest, FinalReport, ReportRequest
 from clients.llm_client import LLMError
 from clients.vector_client import VectorError
 
 logger = logging.getLogger("agent-orchestrator")
 
-app = FastAPI(title="CardioAgent - agent-orchestrator")
+app = FastAPI(
+    title="CardioAgent-Ops Agent Orchestrator",
+    description="Service 4 - graphe LangGraph : Analyste -> Cardiologue RAG -> Auditeur",
+    version="2.0.0",
+)
 
 
 def log_inference(request: AnalysisRequest, report: FinalReport, latency_s: float):
@@ -31,6 +35,9 @@ def log_inference(request: AnalysisRequest, report: FinalReport, latency_s: floa
             mlflow.log_params(
                 {
                     "audio_label": request.audio.label,
+                    "audio_model": str(request.audio.model_name),
+                    "audio_model_version": str(request.audio.version),
+                    "audio_run_id": str(request.audio.run_id),
                     "llm_model": config.LLM_MODEL,
                     "audit_verdict": report.audit.verdict,
                     "severity": report.analyst.severity,
@@ -38,7 +45,7 @@ def log_inference(request: AnalysisRequest, report: FinalReport, latency_s: floa
             )
             mlflow.log_metrics(
                 {
-                    "audio_probability": request.audio.probability,
+                    "probability_abnormal": request.audio.probability_abnormal,
                     "n_citations": len(report.cardiologist.citations),
                     "is_grounded": float(report.audit.is_grounded),
                     "latency_s": latency_s,
@@ -48,17 +55,24 @@ def log_inference(request: AnalysisRequest, report: FinalReport, latency_s: floa
         logger.warning("Traçage MLflow ignoré : %s", exc)
 
 
+@app.get("/")
+def root():
+    return {"service": "agent-orchestrator", "status": "running"}
+
+
 @app.get("/health")
 def health():
     return {"status": "ok", "service": "agent-orchestrator"}
 
 
-@app.post("/orchestrate", response_model=FinalReport)
-def orchestrate(request: AnalysisRequest):
+@app.post("/report", response_model=FinalReport)
+def report(body: ReportRequest):
+    """Contrat appelé par l'api-gateway : {"prediction": {...}, "patient": "..."}."""
+    request = AnalysisRequest(audio=body.prediction, patient=body.patient)
     start = time.perf_counter()
     try:
-        report = run_pipeline(request)
+        result = run_pipeline(request)
     except (LLMError, VectorError) as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
-    log_inference(request, report, time.perf_counter() - start)
-    return report
+    log_inference(request, result, time.perf_counter() - start)
+    return result

@@ -40,7 +40,7 @@ def empty_search(query):
 
 @pytest.fixture
 def request_abnormal():
-    return AnalysisRequest(audio=AudioAnalysis(label="abnormal", probability=0.87))
+    return AnalysisRequest(audio=AudioAnalysis(label="abnormal", probability_abnormal=0.87))
 
 
 def test_pipeline_nominal(request_abnormal):
@@ -70,4 +70,4 @@ def test_approved_requires_grounding():
 
 def test_invalid_probability_rejected():
     with pytest.raises(ValidationError):
-        AudioAnalysis(label="normal", probability=1.5)
+        AudioAnalysis(label="normal", probability_abnormal=1.5)

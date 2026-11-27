@@ -3,26 +3,27 @@ from typing import Literal
 from pydantic import BaseModel, Field, model_validator
 
 
-# ---------- Entrée (venant de l'audio-engine) ----------
+# ---------- Entrée (contrat api-gateway / audio-engine) ----------
 class AudioAnalysis(BaseModel):
     label: Literal["normal", "abnormal"]
-    probability: float = Field(ge=0.0, le=1.0)
-    model_name: str = "cardio_model.onnx"
+    probability_abnormal: float = Field(ge=0.0, le=1.0)
+    model_name: str | None = None
+    version: str | None = None
+    model_type: str | None = None
+    run_id: str | None = None
     duration_s: float | None = Field(default=None, gt=0)
-
-
-class PatientContext(BaseModel):
-    age: int | None = Field(default=None, ge=0, le=120)
-    risk_factors: list[str] = Field(default_factory=list)
-    symptoms: list[str] = Field(default_factory=list)
-    planned_surgery: str | None = None
 
 
 class AnalysisRequest(BaseModel):
     audio: AudioAnalysis
-    patient: PatientContext | None = None
+    patient: str = ""
 
 
+class ReportRequest(BaseModel):
+    """Corps de POST /report, tel qu'envoyé par l'api-gateway."""
+
+    prediction: AudioAnalysis
+    patient: str = ""
 # ---------- Agent 1 : Analyste ----------
 class AnalystOutput(BaseModel):
     summary: str = Field(min_length=10)
