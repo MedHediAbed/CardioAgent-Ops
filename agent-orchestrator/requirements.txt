@@ -9,9 +9,8 @@ pydantic>=2.7
 fastapi>=0.110
 uvicorn[standard]>=0.29
 
-# Appels vers llm-server (Ollama) et vector-db (Qdrant)
+# Appels vers llm-server (Ollama) et rag-engine
 httpx>=0.27
-qdrant-client>=1.9
 
 # Traçabilité des inférences
 mlflow-skinny>=2.12
