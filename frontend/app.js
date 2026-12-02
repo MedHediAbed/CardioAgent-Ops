@@ -1,6 +1,5 @@
 // CardioAgent-Ops web UI. Every call goes through the API gateway (nginx proxies /api/ to it).
 const API = "api";
-const MODEL_KEYS = { random_forest: "Random Forest", svm: "SVM", xgboost: "XGBoost", cnn_1d: "1D-CNN", cnn_2d: "2D-CNN" };
 const WINDOW_S = 5;
 const HOP_S = 2.5;
 
@@ -267,9 +266,7 @@ function renderResult(result, withReport) {
 
   const details = {
     "Duration": result.duration_s != null ? `${result.duration_s} s` : "–",
-    "Windows analyzed": prediction.n_windows,
-    "Model": `${MODEL_KEYS[prediction.model_type] ?? prediction.model_type ?? "?"} · ${prediction.model_name} v${prediction.version}`,
-    "MLflow run": prediction.run_id ?? "–"
+    "Windows analyzed": prediction.n_windows
   };
   field("details").innerHTML = Object.entries(details).map(([k, v]) => `<dt>${k}</dt><dd>${escapeHtml(v)}</dd>`).join("");
 
