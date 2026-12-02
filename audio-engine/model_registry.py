@@ -1,4 +1,5 @@
 import os
+import time
 
 import numpy as np
 
@@ -7,26 +8,31 @@ MODEL_NAME = os.getenv("MODEL_NAME", "heart-sound-classifier")
 MODEL_ALIAS = os.getenv("MODEL_ALIAS", "production")
 MODEL_URI = f"models:/{MODEL_NAME}@{MODEL_ALIAS}"
 
-THRESHOLD = 0.5
+DEFAULT_THRESHOLD = 0.5
+
+# After a failed load, wait this long before trying again (the MLflow client
+# retries for a long time, so we do not retry on every request).
+RETRY_AFTER_S = int(os.getenv("MODEL_RETRY_AFTER_S", "60"))
 
 # Loaded lazily from the MLflow model registry, once.
-# If loading fails we keep the error and do not retry on every request
-# (the MLflow client retries for a long time) -> call reload_model() instead.
 _model = None
 _version = None
 _load_error = None
+_failed_at = 0.0
 
 
 def get_model():
     """
     Load the model the "production" alias points to (any of the 5 models:
-    they all take the preprocessed signal as input).
+    they all take the preprocessed 5 s windows as input).
     Returns None if no model is available.
     """
 
-    global _model, _version, _load_error
+    global _model, _version, _load_error, _failed_at
 
-    if _model is None and _load_error is None:
+    retry_due = _load_error is not None and time.monotonic() - _failed_at >= RETRY_AFTER_S
+
+    if _model is None and (_load_error is None or retry_due):
         try:
             import mlflow.pyfunc
             from mlflow.tracking import MlflowClient
@@ -37,10 +43,13 @@ def get_model():
             _version = {
                 "version": version.version,
                 "model_type": version.tags.get("model_type"),
-                "run_id": version.run_id
+                "run_id": version.run_id,
+                "threshold": float(version.tags.get("threshold", DEFAULT_THRESHOLD))
             }
+            _load_error = None
         except Exception as error:
             _load_error = str(error)
+            _failed_at = time.monotonic()
 
     return _model
 
@@ -68,9 +77,11 @@ def model_status():
     }
 
 
-def predict(signal: np.ndarray):
+def predict(windows: np.ndarray):
     """
-    Classify one preprocessed recording.
+    Classify one preprocessed recording, given as its 5 s windows (n, 10000).
+    The probability of the recording is the mean over its windows, exactly as
+    in the cross-validation of train.py.
     Returns None if no model is available.
     """
 
@@ -79,11 +90,15 @@ def predict(signal: np.ndarray):
     if model is None:
         return None
 
-    probability = float(model.predict(signal[np.newaxis, :].astype(np.float32))[0])
+    window_probabilities = np.asarray(model.predict(windows.astype(np.float32)), dtype=float)
+    probability = float(window_probabilities.mean())
+    threshold = _version["threshold"]
 
     return {
-        "label": "abnormal" if probability >= THRESHOLD else "normal",
+        "label": "abnormal" if probability >= threshold else "normal",
         "probability_abnormal": round(probability, 4),
+        "n_windows": len(window_probabilities),
+        "window_probabilities": [round(float(p), 4) for p in window_probabilities],
         "model_name": MODEL_NAME,
         **_version
     }

@@ -4,7 +4,7 @@ import tempfile
 from fastapi import FastAPI, UploadFile, File, HTTPException
 
 from audio_processing import preprocess_audio
-from model_registry import model_status, predict, reload_model
+from model_registry import get_model, model_status, predict, reload_model
 
 
 app = FastAPI(
@@ -27,6 +27,18 @@ def health_check():
     return {
         "status": "healthy"
     }
+
+
+@app.get("/ready")
+def readiness():
+    """
+    Ready only when the production model is loaded (liveness: /health).
+    """
+
+    if get_model() is None:
+        raise HTTPException(status_code=503, detail=model_status())
+
+    return {"status": "ready", **model_status()}
 
 
 @app.get("/model")
@@ -85,21 +97,30 @@ async def analyze_audio(file: UploadFile = File(...)):
             temp_file.write(audio_bytes)
             temp_path = temp_file.name
 
-        # Run the preprocessing pipeline
-        result = preprocess_audio(temp_path)
+        # Run the preprocessing pipeline (whole recording -> 5 s windows)
+        try:
+            result = preprocess_audio(temp_path)
+        except Exception as error:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Cannot read the recording: {str(error)}"
+            )
 
         # Classify with the model from the MLflow registry
-        prediction = predict(result["signal"])
+        prediction = predict(result["windows"])
 
         return {
             "status": "success",
             "filename": file.filename,
             "sample_rate": result["sample_rate"],
-            "signal_length": len(result["signal"]),
-            "mfcc_shape": list(result["mfcc"].shape),
+            "duration_s": round(result["duration_s"], 2),
+            "n_windows": len(result["windows"]),
             "message": "Audio preprocessing completed successfully",
             "prediction": prediction or "no model available"
         }
+
+    except HTTPException:
+        raise
 
     except Exception as error:
         raise HTTPException(

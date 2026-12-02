@@ -1,25 +1,35 @@
 """
-Compare the 5 heart-sound classifiers with 3-fold cross-validation and track
-everything in MLflow:
+Benchmark the heart-sound classifiers with 3-fold cross-validation and track
+everything in MLflow. Uses EVERY recording of the dataset, in full:
 
-    python train.py ../ourdataset/ourdataset/train
-    python train.py ../ourdataset/ourdataset/train --promote
-    python train.py ../ourdataset/ourdataset/train --models svm cnn_1d --epochs 5
+    python train.py ../ourdataset/ourdataset/train                         # the 5 models
+    python train.py ../ourdataset/ourdataset/train --models random_forest svm xgboost
+    python train.py ../ourdataset/ourdataset/train --models cnn_1d cnn_2d   # GPU if available
+    python select_model.py --promote                                        # pick the best of the 5
+
+The ML and DL models can be trained in two separate processes (in parallel, or
+on two machines logging to the same MLflow server): the folds are deterministic
+and fingerprinted, and select_model.py only compares runs made on the same
+data, folds and preprocessing.
 
 `data_dir` contains one folder per class: normal/ and abnormal/ (.wav files).
 
-Each fold trains on 2/3 of the patients (66%) and tests on the other 1/3 (34%).
-All recordings of one patient (112_..._A.wav, 112_..._B.wav, ...) stay in the
-same fold, otherwise the model is tested on patients it has already heard.
+Split: each fold trains on 2/3 of the patients (~66%) and tests on the other
+1/3 (~34%). All recordings of one patient (112_..._A.wav, 112_..._B.wav, ...)
+stay in the same fold, otherwise the model is tested on patients it has
+already heard. Each recording is cut into 5 s windows (see audio_processing.py):
+the models learn on windows, and are evaluated per recording (mean probability
+of its windows), which is what the audio-engine returns.
 
 MLflow (MLFLOW_TRACKING_URI, default: http://localhost:5000):
     experiment "heart-sound-classification"
       run "comparison"
+        ├─ folds.csv: fold of every recording
         └─ 1 child run per model: params, metrics of every fold + mean/std,
-           final model trained on the whole dataset
-    the best model (mean MAcc) is registered as "heart-sound-classifier"
+           out-of-fold predictions, final model trained on the whole dataset
 """
 import argparse
+import hashlib
 import sys
 import time
 from importlib.metadata import PackageNotFoundError, version
@@ -28,18 +38,17 @@ from pathlib import Path
 import mlflow
 import numpy as np
 from mlflow.models import infer_signature
-from mlflow.tracking import MlflowClient
 from sklearn.metrics import f1_score, recall_score, roc_auc_score
 from sklearn.model_selection import StratifiedGroupKFold
 
-from audio_processing import N_MFCC, TARGET_DURATION, TARGET_SAMPLE_RATE, fix_audio_length, load_audio, normalize_audio
-from heart_models import ALL_MODELS, DEFAULT_PARAMS, DL_MODELS, ML_MODELS, train_model
-from model_registry import MODEL_ALIAS, MODEL_NAME
+from audio_processing import preprocess_audio, preprocessing_config
+from heart_models import ALL_MODELS, DEFAULT_PARAMS, DL_MODELS, INPUT_KIND, ML_MODELS, prepare_inputs, torch_device, train_model
 
 
 EXPERIMENT_NAME = "heart-sound-classification"
 N_FOLDS = 3
 CLASSES = {"normal": 0, "abnormal": 1}
+THRESHOLD = 0.5
 
 # PhysioNet/CinC 2016 score: mean of sensitivity and specificity.
 # Accuracy alone is misleading here: predicting "normal" for everyone already gives 77%.
@@ -60,13 +69,23 @@ def patient_id(wav_path: Path):
     return wav_path.stem.rsplit("_", 1)[0]
 
 
+def fingerprint(lines: list[str]):
+    return hashlib.sha256("\n".join(lines).encode()).hexdigest()[:16]
+
+
 def load_dataset(data_dir: str):
     """
-    Read every .wav of normal/ and abnormal/ and preprocess it
-    exactly like the audio-engine does at inference time.
+    Read every .wav of normal/ and abnormal/ and preprocess it exactly like
+    the audio-engine does at inference time. Nothing is skipped or truncated:
+    a file that cannot be read stops the training.
+
+    Returns the windows of all recordings, the recording of each window,
+    and one entry per recording (file, label, patient, duration).
     """
 
-    signals, labels, groups = [], [], []
+    windows, window_recording = [], []
+    recordings = {"file": [], "label": [], "patient": [], "duration_s": []}
+    data_lines = []
 
     for class_name, label in CLASSES.items():
         class_dir = Path(data_dir) / class_name
@@ -75,25 +94,59 @@ def load_dataset(data_dir: str):
             raise SystemExit(f"Missing folder: {class_dir}")
 
         files = sorted(class_dir.glob("*.wav"))
-        print(f"Loading {len(files)} {class_name} recordings...")
+
+        if not files:
+            raise SystemExit(f"No .wav file in {class_dir}")
+
+        print(f"Loading {len(files)} {class_name} recordings...", flush=True)
 
         for wav_path in files:
-            signal, _ = load_audio(str(wav_path))
+            try:
+                result = preprocess_audio(str(wav_path))
+            except Exception as error:
+                raise SystemExit(f"Cannot read {wav_path}: {error}")
 
-            signals.append(fix_audio_length(normalize_audio(signal)))
-            labels.append(label)
-            groups.append(patient_id(wav_path))
+            index = len(recordings["file"])
 
-    return np.array(signals, dtype=np.float32), np.array(labels), np.array(groups)
+            windows.append(result["windows"])
+            window_recording.append(np.full(len(result["windows"]), index))
+
+            recordings["file"].append(f"{class_name}/{wav_path.name}")
+            recordings["label"].append(label)
+            recordings["patient"].append(patient_id(wav_path))
+            recordings["duration_s"].append(result["duration_s"])
+            data_lines.append(f"{class_name}/{wav_path.name},{wav_path.stat().st_size}")
+
+    recordings = {key: np.array(values) for key, values in recordings.items()}
+    recordings["data_sha"] = fingerprint(data_lines)
+
+    return np.concatenate(windows), np.concatenate(window_recording), recordings
+
+
+def make_folds(recordings: dict):
+    """
+    Same 3 folds for every model (and every machine): grouped by patient,
+    stratified by label, fixed seed. Returns [(train recordings, test recordings)].
+    """
+
+    splitter = StratifiedGroupKFold(n_splits=N_FOLDS, shuffle=True, random_state=42)
+    folds = list(splitter.split(recordings["file"], recordings["label"], recordings["patient"]))
+
+    fold_of = np.zeros(len(recordings["file"]), dtype=int)
+
+    for fold, (_, test_index) in enumerate(folds, start=1):
+        fold_of[test_index] = fold
+
+    return folds, fold_of
 
 
 def evaluate(labels: np.ndarray, probabilities: np.ndarray):
     """
-    Screening metrics: missing an abnormal heart (sensitivity) is worse
-    than a false alarm (specificity).
+    Recording-level screening metrics: missing an abnormal heart (sensitivity)
+    is worse than a false alarm (specificity).
     """
 
-    predictions = (probabilities >= 0.5).astype(int)
+    predictions = (probabilities >= THRESHOLD).astype(int)
 
     sensitivity = recall_score(labels, predictions, pos_label=1, zero_division=0)
     specificity = recall_score(labels, predictions, pos_label=0, zero_division=0)
@@ -108,51 +161,79 @@ def evaluate(labels: np.ndarray, probabilities: np.ndarray):
     }
 
 
+def recording_probabilities(window_probabilities: np.ndarray, window_recording: np.ndarray, n_recordings: int):
+    """
+    Mean probability of the windows of each recording (= heart_models.recording_probability).
+    """
+
+    sums = np.bincount(window_recording, weights=window_probabilities, minlength=n_recordings)
+    counts = np.bincount(window_recording, minlength=n_recordings)
+
+    return np.divide(sums, counts, out=np.full(n_recordings, np.nan), where=counts > 0)
+
+
 def model_requirements():
     """
-    Pin the libraries the logged model needs (faster and more reliable
-    than letting MLflow guess them).
+    Pin the libraries the logged model needs to the versions it was trained with
+    (a pickled scikit-learn model must be loaded with the same version).
     """
 
     requirements = []
 
-    for package in ("numpy", "librosa", "scikit-learn", "xgboost", "xgboost-cpu", "torch"):
+    for package in ("numpy", "scipy", "librosa", "soundfile", "scikit-learn", "xgboost", "torch"):
         try:
-            requirements.append(f"{package}=={version(package)}")
+            requirements.append(f"{package}=={version(package).split('+')[0]}")
         except PackageNotFoundError:
             pass
 
     return requirements
 
 
-def run_model(name: str, params: dict, signals: np.ndarray, labels: np.ndarray, folds: list):
+def run_model(name: str, params: dict, inputs: np.ndarray, windows: np.ndarray,
+              window_recording: np.ndarray, recordings: dict, folds: list, fold_of: np.ndarray, tags: dict):
     """
     One MLflow child run: cross-validation, then the final model trained on all the data.
     """
 
+    labels = recordings["label"]
+    window_labels = labels[window_recording]
+    n_recordings = len(labels)
+
     with mlflow.start_run(run_name=name, nested=True) as run:
-        mlflow.set_tag("model_family", "ml" if name in ML_MODELS else "dl")
+        mlflow.set_tags({**tags, "model_family": "ml" if name in ML_MODELS else "dl"})
         mlflow.log_params(params)
 
+        if name in DL_MODELS:
+            mlflow.set_tag("device", str(torch_device()))
+
         fold_metrics = []
-        oof_probabilities = np.zeros(len(labels))
-        oof_folds = np.zeros(len(labels), dtype=int)
+        oof_probabilities = np.full(n_recordings, np.nan)
         start_time = time.perf_counter()
 
-        for fold, (train_index, test_index) in enumerate(folds, start=1):
-            model = train_model(name, params, signals[train_index], labels[train_index], log_prefix=f"fold{fold}_")
-            probabilities = model.predict_proba(signals[test_index])
-            metrics = evaluate(labels[test_index], probabilities)
+        for fold, (train_recordings, test_recordings) in enumerate(folds, start=1):
+            train_windows = np.isin(window_recording, train_recordings)
+            test_windows = ~train_windows
 
-            oof_probabilities[test_index] = probabilities
-            oof_folds[test_index] = fold
+            model = train_model(name, params, inputs[train_windows], window_labels[train_windows],
+                                log_prefix=f"fold{fold}_")
+
+            probabilities = recording_probabilities(
+                model.predict_inputs(inputs[test_windows]), window_recording[test_windows], n_recordings
+            )[test_recordings]
+
+            metrics = evaluate(labels[test_recordings], probabilities)
+            oof_probabilities[test_recordings] = probabilities
 
             # step = fold number -> one curve per metric in the MLflow UI
             for metric, value in metrics.items():
                 mlflow.log_metric(f"fold_{metric}", value, step=fold)
 
             fold_metrics.append(metrics)
-            print(f"  {name} fold {fold}: macc={metrics['macc']:.3f} auc={metrics['roc_auc']:.3f}")
+            print(f"  {name} fold {fold}: macc={metrics['macc']:.3f} auc={metrics['roc_auc']:.3f} "
+                  f"({train_windows.sum()} train / {test_windows.sum()} test windows)", flush=True)
+
+        if np.isnan(oof_probabilities).any():
+            raise RuntimeError("Some recordings were never scored: the folds do not cover the dataset")
 
         summary = {}
 
@@ -164,17 +245,21 @@ def run_model(name: str, params: dict, signals: np.ndarray, labels: np.ndarray, 
         summary["cv_time_s"] = time.perf_counter() - start_time
         mlflow.log_metrics(summary)
 
-        # Out-of-fold predictions: every recording scored by the model that never saw it.
+        # Out-of-fold predictions: every recording scored by the model that never saw it (nor its patient).
         # Used by benchmark/ for the confusion matrices and ROC curves.
-        rows = ["fold,label,probability_abnormal"] + [
-            f"{fold},{label},{probability:.6f}"
-            for fold, label, probability in zip(oof_folds, labels, oof_probabilities)
+        rows = ["file,patient,fold,label,probability_abnormal"] + [
+            f"{file},{patient},{fold},{label},{probability:.6f}"
+            for file, patient, fold, label, probability
+            in zip(recordings["file"], recordings["patient"], fold_of, labels, oof_probabilities)
         ]
         mlflow.log_text("\n".join(rows), "oof_predictions.csv")
 
-        # Model to deploy: same recipe, trained on the whole dataset
-        final_model = train_model(name, params, signals, labels, log_prefix="final_")
-        example = signals[:2]
+        # Model to deploy: same recipe, trained on every window of every recording
+        start_time = time.perf_counter()
+        final_model = train_model(name, params, inputs, window_labels, log_prefix="final_")
+        mlflow.log_metric("final_train_time_s", time.perf_counter() - start_time)
+
+        example = windows[:2]
 
         model_info = mlflow.pyfunc.log_model(
             name="model",
@@ -183,6 +268,7 @@ def run_model(name: str, params: dict, signals: np.ndarray, labels: np.ndarray, 
             signature=infer_signature(example, final_model.predict_proba(example)),
             pip_requirements=model_requirements()
         )
+        mlflow.set_tag("model_uri", model_info.model_uri)
 
     return {"name": name, "run_id": run.info.run_id, "model_uri": model_info.model_uri, **summary}
 
@@ -208,73 +294,112 @@ def print_comparison(results: list[dict]):
     return table
 
 
-def compare(data_dir: str, models: list[str], epochs: int | None, promote: bool):
-    signals, labels, groups = load_dataset(data_dir)
+def set_experiment():
+    """
+    Two train.py processes started together (ML + DL) both try to create the
+    experiment: the loser must use the winner's, never fall back to "Default".
+    """
 
-    print(f"{len(signals)} recordings, {len(set(groups))} patients, {labels.sum()} abnormal")
+    for _ in range(10):
+        experiment = mlflow.get_experiment_by_name(EXPERIMENT_NAME)
 
-    # Same 3 folds for every model -> fair comparison
-    splitter = StratifiedGroupKFold(n_splits=N_FOLDS, shuffle=True, random_state=42)
-    folds = list(splitter.split(signals, labels, groups))
+        if experiment is not None:
+            return mlflow.set_experiment(experiment_id=experiment.experiment_id)
 
-    mlflow.set_experiment(EXPERIMENT_NAME)
+        try:
+            return mlflow.set_experiment(experiment_id=mlflow.create_experiment(EXPERIMENT_NAME))
+        except Exception:
+            time.sleep(1)   # created meanwhile by the other process
+
+    raise RuntimeError(f"Cannot create or find the MLflow experiment '{EXPERIMENT_NAME}'")
+
+
+def compare(data_dir: str, models: list[str], epochs: int | None):
+    start_time = time.perf_counter()
+    windows, window_recording, recordings = load_dataset(data_dir)
+    print(f"Loaded in {time.perf_counter() - start_time:.0f} s", flush=True)
+
+    labels, patients = recordings["label"], recordings["patient"]
+    folds, fold_of = make_folds(recordings)
+    folds_sha = fingerprint([f"{file},{fold}" for file, fold in zip(recordings["file"], fold_of)])
+
+    print(f"{len(labels)} recordings ({recordings['duration_s'].sum() / 3600:.1f} h of audio), "
+          f"{len(set(patients))} patients, {labels.sum()} abnormal -> {len(windows)} windows of 5 s")
+
+    for fold, (train_recordings, test_recordings) in enumerate(folds, start=1):
+        print(f"  fold {fold}: train {len(set(patients[train_recordings]))} patients "
+              f"({len(train_recordings) / len(labels):.0%} of recordings), "
+              f"test {len(set(patients[test_recordings]))} patients, "
+              f"{labels[test_recordings].mean():.0%} abnormal in test")
+
+    # Tags shared by every run: select_model.py only compares runs with the same ones
+    tags = {
+        "data_sha": recordings["data_sha"],
+        "folds_sha": folds_sha,
+        "preprocessing_sha": fingerprint([f"{k}={v}" for k, v in sorted(preprocessing_config().items())])
+    }
+
+    set_experiment()
 
     with mlflow.start_run(run_name="comparison"):
+        mlflow.set_tags({**tags, "models": ",".join(models)})
         mlflow.log_params({
             "data_dir": Path(data_dir).name,
-            "n_recordings": len(signals),
-            "n_patients": len(set(groups)),
+            "n_recordings": len(labels),
+            "n_patients": len(set(patients)),
             "n_abnormal": int(labels.sum()),
+            "n_windows": len(windows),
+            "audio_hours": round(float(recordings["duration_s"].sum()) / 3600, 2),
             "n_folds": N_FOLDS,
-            "sample_rate": TARGET_SAMPLE_RATE,
-            "duration_s": TARGET_DURATION,
-            "n_mfcc": N_MFCC,
-            "selection_metric": SELECTION_METRIC
+            "threshold": THRESHOLD,
+            "selection_metric": SELECTION_METRIC,
+            **preprocessing_config()
         })
 
+        rows = ["file,patient,label,duration_s,n_windows,fold"] + [
+            f"{file},{patient},{label},{duration:.2f},{count},{fold}"
+            for file, patient, label, duration, count, fold in zip(
+                recordings["file"], patients, labels, recordings["duration_s"],
+                np.bincount(window_recording, minlength=len(labels)), fold_of
+            )
+        ]
+        mlflow.log_text("\n".join(rows), "folds.csv")
+
         results = []
+        prepared = {}
 
         for name in models:
+            kind = INPUT_KIND[name]
+
+            # Each representation is computed once and shared (e.g. the 3 ML models)
+            if kind not in prepared:
+                print(f"Computing '{kind}' inputs for {len(windows)} windows...", flush=True)
+                prepared = {kind: prepare_inputs(kind, windows)}
+
             params = dict(DEFAULT_PARAMS[name])
 
             if epochs and name in DL_MODELS:
                 params["epochs"] = epochs
 
-            print(f"Training {name}...")
-            results.append(run_model(name, params, signals, labels, folds))
+            print(f"Training {name}...", flush=True)
+            results.append(run_model(name, params, prepared[kind], windows, window_recording,
+                                     recordings, folds, fold_of, tags))
 
         table = print_comparison(results)
         mlflow.log_text(table, "comparison.md")
 
-        best = max(results, key=lambda r: r[SELECTION_METRIC])
-
-        mlflow.set_tag("best_model", best["name"])
-        mlflow.log_metric(f"best_{SELECTION_METRIC}", best[SELECTION_METRIC])
-
-    # Only the winner goes to the model registry
-    model_version = mlflow.register_model(best["model_uri"], MODEL_NAME)
-    client = MlflowClient()
-
-    client.set_model_version_tag(MODEL_NAME, model_version.version, "model_type", best["name"])
-    client.set_model_version_tag(MODEL_NAME, model_version.version, SELECTION_METRIC, f"{best[SELECTION_METRIC]:.4f}")
-
-    print(f"Best: {best['name']} ({SELECTION_METRIC}={best[SELECTION_METRIC]:.3f})")
-    print(f"Registered '{MODEL_NAME}' version {model_version.version}")
-
-    if promote:
-        client.set_registered_model_alias(MODEL_NAME, MODEL_ALIAS, model_version.version)
-        print(f"Alias '{MODEL_ALIAS}' -> version {model_version.version}")
+    print(f"Done in {(time.perf_counter() - start_time) / 60:.1f} min. "
+          "Run `python select_model.py --promote` once the 5 models are trained.")
 
 
 if __name__ == "__main__":
     # MLflow prints emojis ("🏃 View run ..."): crashes a Windows cp1252 console otherwise
     sys.stdout.reconfigure(encoding="utf-8")
 
-    parser = argparse.ArgumentParser(description="Compare the 5 heart-sound classifiers")
+    parser = argparse.ArgumentParser(description="Benchmark the heart-sound classifiers")
     parser.add_argument("data_dir", help="Folder with normal/ and abnormal/ sub-folders of .wav files")
     parser.add_argument("--models", nargs="+", choices=ALL_MODELS, default=list(ALL_MODELS))
     parser.add_argument("--epochs", type=int, default=None, help="Override the number of epochs of the CNNs")
-    parser.add_argument("--promote", action="store_true", help=f"Set the '{MODEL_ALIAS}' alias on the best model")
     args = parser.parse_args()
 
-    compare(args.data_dir, args.models, args.epochs, args.promote)
+    compare(args.data_dir, args.models, args.epochs)

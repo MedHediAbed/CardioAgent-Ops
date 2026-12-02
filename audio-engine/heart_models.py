@@ -1,13 +1,16 @@
 """
 The 5 heart-sound classifiers compared in train.py:
 
-    ML (on the MFCC feature vector):  random_forest, svm, xgboost
-    DL (on the signal itself):        cnn_1d (raw signal), cnn_2d (MFCC matrix)
+    ML (on the 62 window features):  random_forest, svm, xgboost
+    DL (on the window itself):       cnn_1d (filtered signal), cnn_2d (MFCC matrix)
 
 Every model is wrapped in HeartSoundModel, so they all take the same input
-(preprocessed signals, shape (n, 10000)) and return the probability of
-"abnormal". The audio-engine can serve any of them without knowing which one it is.
+(preprocessed 5 s windows, shape (n, 10000)) and return the probability of
+"abnormal" for each window. The probability of a recording is the mean over its
+windows (recording_probability). The audio-engine can serve any of them
+without knowing which one it is.
 """
+import mlflow
 import mlflow.pyfunc
 import numpy as np
 
@@ -18,6 +21,15 @@ ML_MODELS = ("random_forest", "svm", "xgboost")
 DL_MODELS = ("cnn_1d", "cnn_2d")
 ALL_MODELS = ML_MODELS + DL_MODELS
 
+# What each model is trained on (computed once per kind in train.py)
+INPUT_KIND = {
+    "random_forest": "features",
+    "svm": "features",
+    "xgboost": "features",
+    "cnn_1d": "signal",
+    "cnn_2d": "mfcc"
+}
+
 DEFAULT_PARAMS = {
     "random_forest": {"n_estimators": 300, "max_depth": None},
     "svm": {"C": 10.0, "gamma": "scale"},
@@ -26,13 +38,31 @@ DEFAULT_PARAMS = {
     "cnn_2d": {"epochs": 30, "batch_size": 32, "learning_rate": 1e-3}
 }
 
-
-def signals_to_features(signals: np.ndarray):
-    return np.stack([extract_features(extract_mfcc(signal)) for signal in signals])
+PREDICT_BATCH = 256
 
 
-def signals_to_mfcc(signals: np.ndarray):
-    return np.stack([extract_mfcc(signal) for signal in signals])
+def prepare_inputs(kind: str, windows: np.ndarray):
+    if kind == "features":
+        return extract_features(windows)
+
+    if kind == "mfcc":
+        return extract_mfcc(windows)
+
+    return windows
+
+
+def recording_probability(window_probabilities: np.ndarray):
+    """
+    Probability that a recording is abnormal = mean over its windows.
+    """
+
+    return float(np.mean(window_probabilities))
+
+
+def torch_device():
+    import torch
+
+    return torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
 
 # ---------------------------------------------------------------- ML models
@@ -52,7 +82,8 @@ def build_ml_model(name: str, params: dict, labels: np.ndarray):
         classifier = RandomForestClassifier(class_weight="balanced", random_state=42, n_jobs=-1, **params)
 
     elif name == "svm":
-        classifier = SVC(kernel="rbf", probability=True, class_weight="balanced", random_state=42, **params)
+        classifier = SVC(kernel="rbf", probability=True, class_weight="balanced", random_state=42,
+                         cache_size=2000, **params)
 
     elif name == "xgboost":
         from xgboost import XGBClassifier
@@ -61,6 +92,7 @@ def build_ml_model(name: str, params: dict, labels: np.ndarray):
             scale_pos_weight=(labels == 0).sum() / max((labels == 1).sum(), 1),
             eval_metric="logloss",
             random_state=42,
+            n_jobs=-1,
             **params
         )
 
@@ -73,9 +105,9 @@ def build_ml_model(name: str, params: dict, labels: np.ndarray):
     ])
 
 
-def train_ml_model(name: str, params: dict, signals: np.ndarray, labels: np.ndarray):
+def train_ml_model(name: str, params: dict, features: np.ndarray, labels: np.ndarray):
     model = build_ml_model(name, params, labels)
-    model.fit(signals_to_features(signals), labels)
+    model.fit(features, labels)
 
     return HeartSoundModel(name, model)
 
@@ -86,7 +118,7 @@ def build_cnn(name: str):
     import torch.nn as nn
 
     if name == "cnn_1d":
-        # (n, 1, 10000) raw signal
+        # (n, 1, 10000) filtered signal
         def block(c_in, c_out):
             return [nn.Conv1d(c_in, c_out, kernel_size=9, padding=4), nn.BatchNorm1d(c_out), nn.ReLU()]
 
@@ -113,42 +145,49 @@ def build_cnn(name: str):
     raise ValueError(f"Unknown DL model: {name}")
 
 
-def train_dl_model(name: str, params: dict, signals: np.ndarray, labels: np.ndarray, log_prefix: str = ""):
+def train_dl_model(name: str, params: dict, inputs: np.ndarray, labels: np.ndarray, log_prefix: str = ""):
     """
-    Train a CNN with a weighted loss (class imbalance).
+    Train a CNN (on the GPU when there is one) with a weighted loss (class imbalance).
     The training loss of every epoch is logged to the active MLflow run.
+    The trained network is moved back to the CPU, so it can be served without a GPU.
     """
 
     import torch
 
     torch.manual_seed(42)
+    device = torch_device()
 
     wrapper = HeartSoundModel(name, build_cnn(name))
 
     if name == "cnn_2d":
         # Standardize each MFCC coefficient with the training-set statistics
-        mfcc = signals_to_mfcc(signals)
-        wrapper.mfcc_mean = mfcc.mean(axis=(0, 2), keepdims=True)[0]
-        wrapper.mfcc_std = mfcc.std(axis=(0, 2), keepdims=True)[0] + 1e-6
+        wrapper.mfcc_mean = inputs.mean(axis=(0, 2), keepdims=True)[0]
+        wrapper.mfcc_std = inputs.std(axis=(0, 2), keepdims=True)[0] + 1e-6
 
-    X = wrapper.to_tensor(signals)
-    y = torch.tensor(labels, dtype=torch.float32).unsqueeze(1)
+    X = wrapper.to_tensor(inputs)
+    y = torch.from_numpy(labels.astype(np.float32)).unsqueeze(1)
 
-    network = wrapper.estimator
+    # The whole training set on the GPU when it fits (~2x faster than copying every batch)
+    try:
+        X, y = X.to(device), y.to(device)
+    except torch.OutOfMemoryError:
+        torch.cuda.empty_cache()
+
+    network = wrapper.estimator.to(device)
     optimizer = torch.optim.Adam(network.parameters(), lr=params["learning_rate"])
-    pos_weight = torch.tensor([(labels == 0).sum() / max((labels == 1).sum(), 1)], dtype=torch.float32)
+    pos_weight = torch.tensor([(labels == 0).sum() / max((labels == 1).sum(), 1)], dtype=torch.float32, device=device)
     loss_function = torch.nn.BCEWithLogitsLoss(pos_weight=pos_weight)
 
     for epoch in range(params["epochs"]):
         network.train()
-        permutation = torch.randperm(len(X))
+        permutation = torch.randperm(len(X), device=X.device)
         total_loss = 0.0
 
         for start in range(0, len(X), params["batch_size"]):
             batch = permutation[start:start + params["batch_size"]]
 
             optimizer.zero_grad()
-            loss = loss_function(network(X[batch]), y[batch])
+            loss = loss_function(network(X[batch].to(device)), y[batch].to(device))
             loss.backward()
             optimizer.step()
 
@@ -157,15 +196,23 @@ def train_dl_model(name: str, params: dict, signals: np.ndarray, labels: np.ndar
         mlflow.log_metric(f"{log_prefix}train_loss", total_loss / len(X), step=epoch)
 
     network.eval()
+    wrapper.estimator = network.cpu()
+
+    del X, y
+    torch.cuda.empty_cache()
 
     return wrapper
 
 
-def train_model(name: str, params: dict, signals: np.ndarray, labels: np.ndarray, log_prefix: str = ""):
-    if name in ML_MODELS:
-        return train_ml_model(name, params, signals, labels)
+def train_model(name: str, params: dict, inputs: np.ndarray, labels: np.ndarray, log_prefix: str = ""):
+    """
+    inputs = prepare_inputs(INPUT_KIND[name], windows), one row per window.
+    """
 
-    return train_dl_model(name, params, signals, labels, log_prefix)
+    if name in ML_MODELS:
+        return train_ml_model(name, params, inputs, labels)
+
+    return train_dl_model(name, params, inputs, labels, log_prefix)
 
 
 # ---------------------------------------------------------------- MLflow wrapper
@@ -173,7 +220,7 @@ def train_model(name: str, params: dict, signals: np.ndarray, labels: np.ndarray
 class HeartSoundModel(mlflow.pyfunc.PythonModel):
     """
     Common interface of the 5 models, saved to MLflow as a pyfunc model.
-    Input: preprocessed signals (n, 10000). Output: probability of "abnormal".
+    Input: preprocessed windows (n, 10000). Output: probability of "abnormal" per window.
     """
 
     def __init__(self, name: str, estimator):
@@ -182,26 +229,44 @@ class HeartSoundModel(mlflow.pyfunc.PythonModel):
         self.mfcc_mean = None
         self.mfcc_std = None
 
-    def to_tensor(self, signals: np.ndarray):
+    def to_tensor(self, inputs: np.ndarray):
         import torch
 
         if self.name == "cnn_1d":
-            x = signals[:, np.newaxis, :]
+            x = inputs[:, np.newaxis, :]
         else:
-            x = ((signals_to_mfcc(signals) - self.mfcc_mean) / self.mfcc_std)[:, np.newaxis, :, :]
+            x = ((inputs - self.mfcc_mean) / self.mfcc_std)[:, np.newaxis, :, :]
 
-        return torch.tensor(x, dtype=torch.float32)
+        return torch.from_numpy(np.ascontiguousarray(x, dtype=np.float32))
 
-    def predict_proba(self, signals: np.ndarray):
-        signals = np.asarray(signals, dtype=np.float32)
+    def predict_inputs(self, inputs: np.ndarray):
+        """
+        Probabilities from already prepared inputs (features / signal / MFCC).
+        """
 
         if self.name in ML_MODELS:
-            return self.estimator.predict_proba(signals_to_features(signals))[:, 1]
+            return self.estimator.predict_proba(inputs)[:, 1]
 
         import torch
 
+        device = torch_device()
+        network = self.estimator.to(device)
+        X = self.to_tensor(inputs)
+        probabilities = []
+
         with torch.no_grad():
-            return torch.sigmoid(self.estimator(self.to_tensor(signals))).squeeze(1).numpy()
+            for start in range(0, len(X), PREDICT_BATCH):
+                logits = network(X[start:start + PREDICT_BATCH].to(device))
+                probabilities.append(torch.sigmoid(logits).squeeze(1).cpu().numpy())
+
+        self.estimator = network.cpu()
+
+        return np.concatenate(probabilities)
+
+    def predict_proba(self, windows: np.ndarray):
+        windows = np.asarray(windows, dtype=np.float32)
+
+        return self.predict_inputs(prepare_inputs(INPUT_KIND[self.name], windows))
 
     def predict(self, context, model_input, params=None):
         if hasattr(model_input, "to_numpy"):

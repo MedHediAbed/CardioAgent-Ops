@@ -1,10 +1,12 @@
 fastapi
 uvicorn
 python-multipart
-numpy
-librosa
-soundfile
-scikit-learn
-xgboost-cpu
+# Same versions as the training environment: the registered models are pickled with them
+numpy==2.3.5
+scipy==1.17.1
+librosa==0.11.0
+soundfile==0.13.1
+scikit-learn==1.9.0
+xgboost-cpu==3.2.0
 torch
 mlflow-skinny==3.17.2

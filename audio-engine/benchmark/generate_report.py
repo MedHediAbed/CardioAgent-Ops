@@ -1,10 +1,10 @@
 """
 Benchmark report of the 5 heart-sound models, generated from MLflow:
 
-    python generate_report.py                  # last finished "comparison" run
-    python generate_report.py --run-id <id>    # a specific comparison run
+    python generate_report.py
 
-Reads the runs logged by ../train.py and writes into results/:
+Reads the same runs as ../select_model.py (the latest run of each of the 5
+models, all on the same data, folds and preprocessing) and writes into results/:
 
     benchmark_table.csv / .md / .png   mean ± std over the 3 folds
     metrics_comparison.png             MAcc, sensitivity, specificity, ROC-AUC
@@ -17,11 +17,11 @@ Reads the runs logged by ../train.py and writes into results/:
 "Out-of-fold": every recording is scored by the model of the fold where it was
 in the test set, i.e. by a model that never saw it (nor its patient).
 
-The results folder is also logged to the MLflow comparison run (artifacts/benchmark/).
+The results folder is also logged to MLflow, in a "benchmark-report" run.
 MLflow server: MLFLOW_TRACKING_URI (default: http://localhost:5000).
 """
-import argparse
 import os
+import sys
 from datetime import datetime
 from pathlib import Path
 
@@ -35,6 +35,9 @@ import pandas as pd
 from matplotlib.colors import LinearSegmentedColormap
 from mlflow.tracking import MlflowClient
 from sklearn.metrics import confusion_matrix, roc_curve
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+from select_model import latest_comparable_runs  # noqa: E402
 
 
 EXPERIMENT_NAME = "heart-sound-classification"
@@ -87,64 +90,31 @@ plt.rcParams.update({
 
 # ---------------------------------------------------------------- read MLflow
 
-def find_comparison_run(client: MlflowClient, run_id: str | None):
-    if run_id:
-        return client.get_run(run_id)
-
-    experiment = client.get_experiment_by_name(EXPERIMENT_NAME)
-
-    if experiment is None:
-        raise SystemExit(f"No experiment '{EXPERIMENT_NAME}': run ../train.py first")
-
-    runs = client.search_runs(
-        [experiment.experiment_id],
-        "attributes.run_name = 'comparison' and attributes.status = 'FINISHED'",
-        order_by=["attributes.start_time DESC"],
-        max_results=1
-    )
-
-    if not runs:
-        raise SystemExit("No finished 'comparison' run: run ../train.py first")
-
-    return runs[0]
-
-
-def load_model_runs(client: MlflowClient, parent):
+def load_model_runs(client: MlflowClient, runs: dict):
     """
-    One entry per child run: metrics, params, per-fold values,
+    One entry per model run: metrics, params, per-fold values,
     out-of-fold predictions and training loss.
     """
 
-    children = client.search_runs(
-        [parent.info.experiment_id],
-        f"tags.mlflow.parentRunId = '{parent.info.run_id}'"
-    )
     results = []
 
-    for run in children:
-        name = run.info.run_name
-
-        if name not in MODELS:
-            continue
-
+    for name, run in runs.items():
         def history(metric):
             points = sorted(client.get_metric_history(run.info.run_id, metric), key=lambda m: m.step)
             return [point.value for point in points]
 
-        try:
-            oof_path = mlflow.artifacts.download_artifacts(run_id=run.info.run_id, artifact_path="oof_predictions.csv")
-            oof = pd.read_csv(oof_path)
-        except Exception:
-            oof = None   # runs logged before train.py saved the predictions
+        oof_path = mlflow.artifacts.download_artifacts(run_id=run.info.run_id, artifact_path="oof_predictions.csv")
 
         results.append({
             "name": name,
             "run_id": run.info.run_id,
+            "parent_id": run.data.tags["mlflow.parentRunId"],
             "metrics": run.data.metrics,
             "params": run.data.params,
+            "fingerprints": {tag: run.data.tags[tag] for tag in ("data_sha", "folds_sha", "preprocessing_sha")},
             "fold_macc": history("fold_macc"),
             "train_loss": history("final_train_loss"),
-            "oof": oof
+            "oof": pd.read_csv(oof_path)
         })
 
     # Best first (selection metric of train.py)
@@ -196,6 +166,7 @@ def plot_table(table: pd.DataFrame, path: Path):
     chart.auto_set_font_size(False)
     chart.set_fontsize(10)
     chart.scale(1, 1.6)
+    chart.auto_set_column_width([0, 1, 2])
 
     for (row, _), cell in chart.get_celld().items():
         cell.set_edgecolor(GRID)
@@ -232,10 +203,11 @@ def plot_metrics(results: list[dict], path: Path):
         ax.barh(names, values, xerr=errors, color=colors, height=0.6,
                 error_kw={"ecolor": TEXT_SECONDARY, "capsize": 3, "elinewidth": 1})
 
-        for y, value in enumerate(values):
-            ax.text(min(value + 0.02, 1.0), y, f"{value:.3f}", va="center", fontsize=9, color=TEXT)
+        # Label after the whisker so they never overlap
+        for y, (value, error) in enumerate(zip(values, errors)):
+            ax.text(value + error + 0.02, y, f"{value:.3f}", va="center", fontsize=9, color=TEXT)
 
-        ax.set_xlim(0, 1.12)
+        ax.set_xlim(0, 1.25)
         ax.set_xticks([0, 0.25, 0.5, 0.75, 1])
         ax.set_title(METRICS[metric])
         ax.grid(axis="x", color=GRID, linewidth=0.8)
@@ -335,6 +307,36 @@ def plot_folds(results: list[dict], path: Path):
     plt.close(figure)
 
 
+def plot_sensitivity_specificity(results: list[dict], path: Path):
+    """
+    Screening trade-off: the ideal model is in the top-right corner.
+    """
+
+    figure, ax = plt.subplots(figsize=(6.5, 5.5))
+
+    for result in results:
+        display, _, color = MODELS[result["name"]]
+        metrics = result["metrics"]
+
+        ax.errorbar(metrics["specificity"], metrics["sensitivity"],
+                    xerr=metrics.get("specificity_std", 0), yerr=metrics.get("sensitivity_std", 0),
+                    fmt="o", color=color, markersize=10, markeredgecolor=SURFACE, markeredgewidth=2,
+                    ecolor=color, elinewidth=1, capsize=3)
+        ax.annotate(display, (metrics["specificity"], metrics["sensitivity"]),
+                    xytext=(8, 8), textcoords="offset points", fontsize=9)
+
+    ax.set_xlim(0.4, 1)
+    ax.set_ylim(0.4, 1)
+    ax.set_xlabel("Specificity (normal hearts recognized)")
+    ax.set_ylabel("Sensitivity (abnormal hearts detected)")
+    ax.set_title("Sensitivity / specificity trade-off (mean ± std)")
+    ax.grid(color=GRID, linewidth=0.8)
+    ax.set_axisbelow(True)
+
+    figure.savefig(path)
+    plt.close(figure)
+
+
 def plot_training_loss(results: list[dict], path: Path):
     with_loss = [r for r in results if r["train_loss"]]
 
@@ -365,16 +367,67 @@ def plot_training_loss(results: list[dict], path: Path):
 
 def production_version(client: MlflowClient):
     try:
-        version = client.get_model_version_by_alias(MODEL_NAME, MODEL_ALIAS)
-        return f"version {version.version} ({version.tags.get('model_type')})"
+        return client.get_model_version_by_alias(MODEL_NAME, MODEL_ALIAS)
     except Exception:
-        return "none"
+        return None
 
 
-def write_report(parent, results: list[dict], table: pd.DataFrame, figures: dict, production: str):
+def oof_counts(oof: pd.DataFrame, threshold: float = 0.5):
+    predicted = (oof["probability_abnormal"] >= threshold).astype(int)
+    labels = oof["label"]
+
+    return {
+        "tp": int(((predicted == 1) & (labels == 1)).sum()),
+        "fn": int(((predicted == 0) & (labels == 1)).sum()),
+        "fp": int(((predicted == 1) & (labels == 0)).sum()),
+        "tn": int(((predicted == 0) & (labels == 0)).sum())
+    }
+
+
+def best_oof_threshold(oof: pd.DataFrame):
+    """
+    Threshold that maximizes the out-of-fold MAcc (for information only: chosen on the test predictions).
+    """
+
+    best = (0.5, 0.0)
+
+    for threshold in np.arange(0.05, 0.96, 0.01):
+        counts = oof_counts(oof, threshold)
+        macc = (counts["tp"] / max(counts["tp"] + counts["fn"], 1) + counts["tn"] / max(counts["tn"] + counts["fp"], 1)) / 2
+
+        if macc > best[1]:
+            best = (float(threshold), macc)
+
+    return best
+
+
+def library_versions():
+    import importlib.metadata as metadata
+
+    versions = [f"Python {sys.version.split()[0]}"]
+
+    for package in ("numpy", "scipy", "librosa", "scikit-learn", "xgboost", "torch", "mlflow"):
+        try:
+            versions.append(f"{package} {metadata.version(package)}")
+        except metadata.PackageNotFoundError:
+            pass
+
+    return ", ".join(versions)
+
+
+def write_report(parent, results: list[dict], table: pd.DataFrame, figures: dict, production):
     params = parent.data.params
     best = results[0]
     best_name = MODELS[best["name"]][0]
+
+    if production is not None:
+        production_text = f"version {production.version} ({MODELS.get(production.tags.get('model_type'), ('?',))[0]})"
+    else:
+        production_text = "none (run `python select_model.py --promote`)"
+
+    total_cv_min = sum(r["metrics"].get("cv_time_s", 0) for r in results) / 60
+    total_final_min = sum(r["metrics"].get("final_train_time_s", 0) for r in results) / 60
+    runner_up = results[1]
 
     lines = [
         "# Heart-sound classification - model benchmark",
@@ -382,46 +435,124 @@ def write_report(parent, results: list[dict], table: pd.DataFrame, figures: dict
         f"Generated on {datetime.now():%Y-%m-%d %H:%M} from MLflow run `{parent.info.run_id}` "
         f"(experiment `{EXPERIMENT_NAME}`) by `benchmark/generate_report.py`.",
         "",
+        "## Summary",
+        "",
+        f"- 5 classifiers (3 ML, 2 DL) were compared on the **whole dataset**: {params.get('n_recordings')} recordings "
+        f"({params.get('audio_hours')} h of audio), with the same patient-grouped {params.get('n_folds')}-fold "
+        "cross-validation, the same preprocessing and the same metric.",
+        f"- **{best_name} wins** with MAcc {best['metrics']['macc']:.3f} ± {best['metrics'].get('macc_std', 0):.3f} "
+        f"(sensitivity {best['metrics']['sensitivity']:.3f}, specificity {best['metrics']['specificity']:.3f}), "
+        f"ahead of {MODELS[runner_up['name']][0]} ({runner_up['metrics']['macc']:.3f}).",
+        f"- After cross-validation, every model was retrained on **100% of the data**; the final {best_name} is served "
+        f"by the audio-engine from the MLflow registry: `{MODEL_NAME}@{MODEL_ALIAS}` = {production_text}.",
+        f"- Total compute: {total_cv_min:.0f} min of cross-validation + {total_final_min:.0f} min of final training "
+        "(ML models on CPU, CNNs on GPU).",
+        "",
         "## Protocol",
         "",
         f"- **Data:** {params.get('n_recordings')} PCG recordings, {params.get('n_patients')} patients, "
         f"{params.get('n_abnormal')} abnormal ({int(params.get('n_abnormal', 0)) / max(int(params.get('n_recordings', 1)), 1):.0%}).",
-        f"- **Preprocessing:** resampled to {params.get('sample_rate')} Hz, normalized, cut/padded to "
-        f"{params.get('duration_s')} s, {params.get('n_mfcc')} MFCCs.",
+        f"- **Audio used:** {params.get('audio_hours')} h, every recording in full: "
+        f"{params.get('n_windows')} windows of {params.get('window_s')} s (hop {params.get('window_hop_s')} s, "
+        "last window aligned on the end of the recording, recordings shorter than 5 s zero-padded).",
+        f"- **Preprocessing:** resampled to {params.get('sample_rate')} Hz, band-pass {params.get('bandpass_hz')} Hz, "
+        f"each window standardized; {params.get('n_mfcc')} MFCCs on "
+        f"{1000 * int(params.get('mfcc_win_length', 0)) // int(params.get('sample_rate', 1))} ms frames every "
+        f"{1000 * int(params.get('mfcc_hop_length', 0)) // int(params.get('sample_rate', 1))} ms.",
         f"- **Evaluation:** {params.get('n_folds')}-fold cross-validation grouped by patient "
-        "(each fold: ~66% train / ~34% test, a patient is never in both).",
+        "(each fold: ~66% train / ~34% test, a patient is never in both). The models learn on windows and "
+        "are scored per recording (mean probability of its windows, threshold 0.5), like the audio-engine.",
         "- **Selection metric:** MAcc = (sensitivity + specificity) / 2, the PhysioNet/CinC 2016 score. "
         "Accuracy is misleading here: always answering \"normal\" already scores ~77%.",
         "",
         "| Model | Family | Input |",
         "|---|---|---|",
-        "| Random Forest, SVM, XGBoost | ML | 26 features: mean + std of the 13 MFCCs |",
-        "| 1D-CNN | DL | raw signal (10 000 samples) |",
-        "| 2D-CNN | DL | MFCC matrix (13 × 20) |",
+        "| Random Forest, SVM, XGBoost | ML | 62 features per window: mean + std of 13 MFCCs, their 13 deltas "
+        "and 5 spectral descriptors |",
+        "| 1D-CNN | DL | filtered window (10 000 samples) |",
+        "| 2D-CNN | DL | MFCC matrix (13 × 251) |",
         "",
         "## Results",
         "",
         table_markdown(table),
         "",
         f"**Best model: {best_name}** (MAcc {best['metrics']['macc']:.3f} ± {best['metrics'].get('macc_std', 0):.3f}). "
-        f"Registry `{MODEL_NAME}@{MODEL_ALIAS}`: {production}.",
+        f"Registry `{MODEL_NAME}@{MODEL_ALIAS}`: {production_text}.",
+        "",
+        "![Table](benchmark_table.png)",
         "",
         "![Metrics](metrics_comparison.png)",
         "",
-        "![Stability across folds](folds_macc.png)",
-        ""
+        "![Sensitivity / specificity](sensitivity_specificity.png)",
+        "",
+        "### MAcc per fold",
+        "",
+        "| Model | " + " | ".join(f"Fold {i + 1}" for i in range(len(best["fold_macc"]))) + " | Mean ± std |",
+        "|---|" + "---|" * (len(best["fold_macc"]) + 1)
     ]
 
+    for result in results:
+        lines.append(f"| {MODELS[result['name']][0]} | " + " | ".join(f"{v:.3f}" for v in result["fold_macc"])
+                     + f" | {result['metrics']['macc']:.3f} ± {result['metrics'].get('macc_std', 0):.3f} |")
+
+    lines += ["", "![Stability across folds](folds_macc.png)", ""]
+
+    lines += [
+        "## Errors (out-of-fold, threshold 0.5)",
+        "",
+        "Every recording counted once, scored by the fold model that never saw its patient.",
+        "",
+        "| Model | Abnormal detected (TP) | Abnormal missed (FN) | False alarms (FP) | Normal correct (TN) |",
+        "|---|---|---|---|---|"
+    ]
+
+    for result in results:
+        counts = oof_counts(result["oof"])
+        lines.append(f"| {MODELS[result['name']][0]} | {counts['tp']} | {counts['fn']} | {counts['fp']} | {counts['tn']} |")
+
+    lines.append("")
+
     if figures.get("confusion"):
-        lines += ["## Confusion matrices (out-of-fold)", "", "![Confusion matrices](confusion_matrices.png)", ""]
+        lines += ["![Confusion matrices](confusion_matrices.png)", ""]
 
     if figures.get("roc"):
         lines += ["## ROC curves (out-of-fold)", "", "![ROC curves](roc_curves.png)", ""]
 
+    lines += [
+        "## Decision threshold",
+        "",
+        "All models are compared at the same threshold (0.5). The ROC-AUC measures the ranking quality "
+        "independently of the threshold: the 5 models are close (0.92), so the differences in MAcc come largely "
+        "from how well 0.5 suits each model. The best out-of-fold threshold below is **for information only**: "
+        "it is chosen on the test predictions, so its MAcc is optimistic and was not used for the selection.",
+        "",
+        "| Model | MAcc @ 0.5 | ROC-AUC | Best OOF threshold | MAcc @ best threshold (optimistic) |",
+        "|---|---|---|---|---|"
+    ]
+
+    for result in results:
+        threshold, macc = best_oof_threshold(result["oof"])
+        lines.append(f"| {MODELS[result['name']][0]} | {result['metrics']['macc']:.3f} | {result['metrics']['roc_auc']:.3f} "
+                     f"| {threshold:.2f} | {macc:.3f} |")
+
+    lines.append("")
+
     if figures.get("loss"):
         lines += ["## CNN training", "", "![Training loss](training_loss.png)", ""]
 
-    lines += ["## Hyper-parameters", "", "| Model | Parameters | MLflow run |", "|---|---|---|"]
+    lines += [
+        "## Training cost",
+        "",
+        "| Model | Device | Cross-validation (3 fits) | Final training (all data) |",
+        "|---|---|---|---|"
+    ]
+
+    for result in results:
+        device = "CPU" if MODELS[result["name"]][1] == "ML" else "GPU (CUDA)"
+        lines.append(f"| {MODELS[result['name']][0]} | {device} | {result['metrics'].get('cv_time_s', 0) / 60:.1f} min "
+                     f"| {result['metrics'].get('final_train_time_s', 0) / 60:.1f} min |")
+
+    lines += ["", "## Hyper-parameters", "", "| Model | Parameters | MLflow run |", "|---|---|---|"]
 
     for result in results:
         parameters = ", ".join(f"{k}={v}" for k, v in sorted(result["params"].items()))
@@ -429,12 +560,33 @@ def write_report(parent, results: list[dict], table: pd.DataFrame, figures: dict
 
     lines += [
         "",
+        "## Production model",
+        "",
+        f"- **Registry:** `{MODEL_NAME}@{MODEL_ALIAS}` = {production_text}.",
+        f"- **Trained on:** all {params.get('n_recordings')} recordings ({params.get('n_windows')} windows), "
+        f"after the cross-validation, with the hyper-parameters above.",
+        "- **Inference:** the audio-engine applies the same preprocessing (`audio_processing.py`), scores each 5 s "
+        "window and averages them; the recording is \"abnormal\" when the mean probability is ≥ 0.5.",
+        f"- **Fingerprints** (identical for the 5 runs, so they are comparable): data `{best['fingerprints']['data_sha']}`, "
+        f"folds `{best['fingerprints']['folds_sha']}`, preprocessing `{best['fingerprints']['preprocessing_sha']}`.",
+        f"- **Software:** {library_versions()}.",
+        "",
+        "## Limitations",
+        "",
+        "- One dataset, no external test set: the scores are cross-validation estimates; the models were not "
+        "validated on recordings from another hospital or stethoscope.",
+        "- The decision threshold (0.5) and the hyper-parameters were not tuned; the CNNs in particular have a high "
+        "ROC-AUC but an unstable sensitivity across folds at 0.5.",
+        "- Labels are per recording (normal / abnormal); the models do not identify the type of pathology.",
+        "- This is a screening aid, not a diagnosis.",
+        "",
         "## Reproduce",
         "",
         "```bash",
         "cd audio-engine",
-        "python train.py ../ourdataset/ourdataset/train --promote   # trains + logs to MLflow",
-        "python benchmark/generate_report.py                        # this report",
+        "python train.py ../ourdataset/ourdataset/train   # or ML / DL in 2 processes with --models",
+        "python select_model.py --promote                  # registers the best model",
+        "python benchmark/generate_report.py               # this report",
         "```",
         ""
     ]
@@ -442,13 +594,19 @@ def write_report(parent, results: list[dict], table: pd.DataFrame, figures: dict
     (RESULTS_DIR / "report.md").write_text("\n".join(lines), encoding="utf-8")
 
 
-def main(run_id: str | None):
+def main():
     client = MlflowClient()
-    parent = find_comparison_run(client, run_id)
-    results = load_model_runs(client, parent)
+    runs, reference = latest_comparable_runs(client)
 
-    if not results:
-        raise SystemExit(f"Comparison run {parent.info.run_id} has no model run")
+    missing = [name for name in MODELS if name not in runs]
+
+    if missing:
+        raise SystemExit(f"Not trained yet on the same data/folds/preprocessing: {', '.join(missing)}")
+
+    results = load_model_runs(client, runs)
+
+    # The protocol parameters are on the "comparison" parent run (same for every model)
+    parent = client.get_run(results[0]["parent_id"])
 
     RESULTS_DIR.mkdir(exist_ok=True)
 
@@ -459,6 +617,7 @@ def main(run_id: str | None):
 
     plot_metrics(results, RESULTS_DIR / "metrics_comparison.png")
     plot_folds(results, RESULTS_DIR / "folds_macc.png")
+    plot_sensitivity_specificity(results, RESULTS_DIR / "sensitivity_specificity.png")
 
     figures = {
         "confusion": plot_confusion_matrices(results, RESULTS_DIR / "confusion_matrices.png"),
@@ -468,16 +627,17 @@ def main(run_id: str | None):
 
     write_report(parent, results, table, figures, production_version(client))
 
-    # Keep the report next to the runs it describes
-    client.log_artifacts(parent.info.run_id, str(RESULTS_DIR), "benchmark")
+    # Keep the report in MLflow, tagged with the runs it describes
+    mlflow.set_experiment(EXPERIMENT_NAME)
+
+    with mlflow.start_run(run_name="benchmark-report"):
+        mlflow.set_tags({**reference, **{f"run_{r['name']}": r["run_id"] for r in results}})
+        mlflow.log_artifacts(str(RESULTS_DIR), "benchmark")
 
     print(table_markdown(table))
     print(f"\nReport: {RESULTS_DIR / 'report.md'}")
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Benchmark report of the heart-sound models")
-    parser.add_argument("--run-id", help="MLflow comparison run (default: the latest)")
-    args = parser.parse_args()
-
-    main(args.run_id)
+    sys.stdout.reconfigure(encoding="utf-8")
+    main()
