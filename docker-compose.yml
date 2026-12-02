@@ -9,13 +9,30 @@
 # Inside the network, services call each other by name, e.g. http://rag-engine:8000
 services:
 
+  frontend:
+    build:
+      context: ./frontend
+    ports:
+      - "${FRONTEND_PORT:-3000}:80"
+    depends_on:
+      - api-gateway
+    networks:
+      - cardio-net
+
   api-gateway:
     build: ./api
     ports:
       - "${API_PORT:-8000}:8000"
+    environment:
+      AUDIO_ENGINE_URL: http://audio-engine:8000
+      RAG_ENGINE_URL: http://rag-engine:8000
+      ORCHESTRATOR_URL: http://agent-orchestrator:8000
+      SERVICE_TIMEOUT_SECONDS: ${SERVICE_TIMEOUT_SECONDS:-120}
+      REPORT_TIMEOUT_SECONDS: ${REPORT_TIMEOUT_SECONDS:-600}
     depends_on:
       - audio-engine
       - rag-engine
+      - agent-orchestrator
     networks:
       - cardio-net
 
@@ -23,6 +40,15 @@ services:
     build: ./audio-engine
     ports:
       - "${AUDIO_PORT:-8002}:8000"
+    environment:
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+      MODEL_NAME: ${MODEL_NAME:-heart-sound-classifier}
+      MODEL_ALIAS: ${MODEL_ALIAS:-production}
+      SVM_BACKEND: ${SVM_BACKEND:-onnx}
+    volumes:
+      - ./datasets/ourdataset:/app/data:ro
+    depends_on:
+      - mlflow
     networks:
       - cardio-net
 
@@ -57,8 +83,55 @@ services:
     networks:
       - cardio-net
 
+  agent-orchestrator:
+    build: ./agent-orchestrator
+    ports:
+      - "${ORCHESTRATOR_PORT:-8004}:8000"
+    environment:
+      RAG_URL: http://rag-engine:8000
+      OLLAMA_URL: http://llm:11434
+      LLM_MODEL: ${LLM_MODEL:-llama3.2:3b}
+      TOP_K: ${TOP_K:-4}
+      MLFLOW_TRACKING_URI: http://mlflow:5000
+    depends_on:
+      - rag-engine
+      - llm
+      - mlflow
+    networks:
+      - cardio-net
+
+  llm:
+    image: ollama/ollama:${OLLAMA_VERSION:-latest}
+    ports:
+      - "${OLLAMA_PORT:-11434}:11434"
+    volumes:
+      - ollama-data:/root/.ollama
+    networks:
+      - cardio-net
+
+  llm-pull:
+    image: ollama/ollama:${OLLAMA_VERSION:-latest}
+    environment:
+      OLLAMA_HOST: http://llm:11434
+    entrypoint: ["ollama", "pull", "${LLM_MODEL:-llama3.2:3b}"]
+    depends_on:
+      - llm
+    restart: on-failure
+    networks:
+      - cardio-net
+
+  mlflow:
+    build: ./mlflow-server
+    ports:
+      - "${MLFLOW_PORT:-5000}:5000"
+    volumes:
+      - ./mlflow-server/mlflow-data:/app/mlflow-data
+    networks:
+      - cardio-net
+
 volumes:
   qdrant-data:
+  ollama-data:
 
 networks:
   cardio-net:

@@ -8,9 +8,11 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 
 AUDIO_ENGINE_URL = os.getenv("AUDIO_ENGINE_URL", "http://localhost:8002").rstrip("/")
 RAG_ENGINE_URL = os.getenv("RAG_ENGINE_URL", "http://localhost:8003").rstrip("/")
+ORCHESTRATOR_URL = os.getenv("ORCHESTRATOR_URL", "http://localhost:8004").rstrip("/")
+REPORT_TIMEOUT_SECONDS = float(os.getenv("REPORT_TIMEOUT_SECONDS", "600"))
 SERVICE_TIMEOUT_SECONDS = float(os.getenv("SERVICE_TIMEOUT_SECONDS", "120"))
 MAX_UPLOAD_BYTES = int(os.getenv("MAX_UPLOAD_BYTES", str(10 * 1024 * 1024)))
-if SERVICE_TIMEOUT_SECONDS <= 0 or MAX_UPLOAD_BYTES <= 0:
+if SERVICE_TIMEOUT_SECONDS <= 0 or REPORT_TIMEOUT_SECONDS <= 0 or MAX_UPLOAD_BYTES <= 0:
     raise ValueError("Timeout and upload size must be positive")
 
 
@@ -51,14 +53,39 @@ class AudioResult(BaseModel):
         return self
 
 
+class RegistryPrediction(BaseModel):
+    model_config = ConfigDict(extra="allow", allow_inf_nan=False)
+    label: Literal["normal", "abnormal"]
+    probability_abnormal: float = Field(ge=0, le=1)
+    threshold: float = Field(default=0.5, ge=0, le=1)
+    n_windows: int | None = Field(default=None, ge=1)
+    window_probabilities: list[float] | None = None
+    duration_s: float | None = Field(default=None, gt=0)
+
+    @model_validator(mode="after")
+    def check_prediction(self):
+        if self.label != ("abnormal" if self.probability_abnormal >= self.threshold else "normal"):
+            raise ValueError("Prediction label and threshold disagree")
+        if self.window_probabilities is not None:
+            if not self.window_probabilities or any(not 0 <= value <= 1 for value in self.window_probabilities):
+                raise ValueError("Window probabilities must be between 0 and 1")
+            if self.n_windows is not None and len(self.window_probabilities) != self.n_windows:
+                raise ValueError("Window count does not match probabilities")
+        return self
+
+
 class GatewayResponse(BaseModel):
     model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
-    status: Literal["success"]
+    status: Literal["success", "partial"]
     filename: str
     size_bytes: int = Field(gt=0)
     message: str
     audio_engine: AudioResult
     rag: dict | None
+    prediction: dict | None = None
+    report: dict | None = None
+    report_error: str | None = None
+    duration_s: float | None = None
 
 
 async def get_service_client():
@@ -116,11 +143,49 @@ def health_check():
     }
 
 
+@app.get("/status")
+async def platform_status(client: httpx.AsyncClient = Depends(get_service_client)):
+    async def probe(url):
+        try:
+            response = await client.get(url, timeout=30)
+            try:
+                detail = response.json()
+            except ValueError:
+                detail = "Invalid JSON response"
+                return {"reachable": True, "ok": False, "detail": detail}
+            return {"reachable": True, "ok": response.is_success, "detail": detail}
+        except httpx.RequestError:
+            return {"reachable": False, "ok": False, "detail": "Service unavailable"}
+
+    return {"api_gateway": {"reachable": True, "ok": True},
+            "audio_engine": await probe(f"{AUDIO_ENGINE_URL}/registry/ready"),
+            "agent_orchestrator": await probe(f"{ORCHESTRATOR_URL}/health")}
+
+
+@app.get("/model")
+async def model_info(client: httpx.AsyncClient = Depends(get_service_client)):
+    try:
+        response = await client.get(f"{AUDIO_ENGINE_URL}/model")
+        response.raise_for_status()
+        result = response.json()
+        if not isinstance(result, dict):
+            raise ValueError("Expected a JSON object")
+        return result
+    except httpx.TimeoutException as error:
+        raise HTTPException(504, "audio-engine timed out") from error
+    except httpx.RequestError as error:
+        raise HTTPException(503, "audio-engine is unavailable") from error
+    except (httpx.HTTPStatusError, ValueError) as error:
+        raise HTTPException(502, "audio-engine returned an invalid response") from error
+
+
 @app.post("/analyze_pcg", response_model=GatewayResponse, response_model_exclude_unset=True)
 async def analyze_pcg(
     file: UploadFile = File(...),
     query: str | None = Form(None, description="Optional clinical question for ESC guideline retrieval"),
     top_k: int = Form(4, ge=1, le=20),
+    patient: str | None = Form(None, description="Patient context; include to request an agent report"),
+    with_report: bool | None = Form(None, description="Request a registry prediction and optionally a report"),
     client: httpx.AsyncClient = Depends(get_service_client)
 ):
 
@@ -181,7 +246,7 @@ async def analyze_pcg(
         if not isinstance(rag_result.get("results"), list):
             raise HTTPException(status_code=502, detail="rag-engine returned an invalid response")
 
-    return {
+    output = {
         "status": "success",
         "filename": file.filename,
         "size_bytes": len(audio_data),
@@ -189,3 +254,26 @@ async def analyze_pcg(
         "audio_engine": audio_result,
         "rag": rag_result
     }
+    if with_report is not None or patient is not None:
+        prediction = await call_service(
+            client, "audio-engine", f"{AUDIO_ENGINE_URL}/registry/predict",
+            files={"file": (file.filename, audio_data, "audio/wav")},
+        )
+        try:
+            prediction = RegistryPrediction.model_validate(prediction).model_dump(mode="json", exclude_unset=True)
+        except ValidationError as error:
+            raise HTTPException(502, "audio-engine returned an invalid prediction") from error
+        output.update(prediction=prediction, duration_s=prediction.get("duration_s"))
+        if with_report is True or (with_report is None and patient is not None):
+            try:
+                report = await call_service(
+                    client, "agent-orchestrator", f"{ORCHESTRATOR_URL}/report",
+                    json={"prediction": prediction, "patient": patient or ""},
+                    timeout=REPORT_TIMEOUT_SECONDS,
+                )
+                output["report"] = report
+            except HTTPException as error:
+                if with_report is None:
+                    raise
+                output.update(status="partial", report=None, report_error=error.detail)
+    return output

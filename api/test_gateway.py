@@ -89,6 +89,74 @@ class GatewayTests(unittest.TestCase):
         self.assertIn(b"Content-Type: audio/wav", request.content)
         self.assertIn(make_wav(), request.content)
 
+    def test_patient_requests_registry_prediction_and_orchestrator_report(self):
+        prediction = {"label": "abnormal", "probability_abnormal": 0.87,
+                      "model_name": "heart-sound-classifier", "version": "3"}
+        report = {"audit": {"verdict": "needs_review"}}
+
+        def handle(request):
+            if request.url.path == "/analyze":
+                return httpx.Response(200, json=AUDIO_RESULT)
+            if request.url.path == "/registry/predict":
+                self.assertIn(make_wav(), request.content)
+                return httpx.Response(200, json=prediction)
+            self.assertEqual(request.url.path, "/report")
+            self.assertEqual(json.loads(request.content),
+                             {"prediction": prediction, "patient": "adult with dyspnea"})
+            return httpx.Response(200, json=report)
+
+        self.handler = handle
+        response = self.upload(data={"patient": "adult with dyspnea"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["prediction"], prediction)
+        self.assertEqual(response.json()["report"], report)
+        self.assertEqual([r.url.path for r in self.requests],
+                         ["/analyze", "/registry/predict", "/report"])
+
+    def test_registry_failure_stops_report(self):
+        self.handler = lambda request: httpx.Response(
+            200, json=AUDIO_RESULT) if request.url.path == "/analyze" else httpx.Response(503)
+        response = self.upload(data={"patient": "adult"})
+        self.assertEqual(response.status_code, 502)
+        self.assertEqual([r.url.path for r in self.requests], ["/analyze", "/registry/predict"])
+
+    def test_frontend_prediction_without_report_even_with_patient(self):
+        prediction = {"label": "normal", "probability_abnormal": 0.2, "duration_s": 11.0}
+        self.handler = lambda request: httpx.Response(
+            200, json=AUDIO_RESULT if request.url.path == "/analyze" else prediction)
+        response = self.upload(data={"patient": "adult", "with_report": "false"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["prediction"], prediction)
+        self.assertEqual(response.json()["duration_s"], 11.0)
+        self.assertEqual([r.url.path for r in self.requests], ["/analyze", "/registry/predict"])
+
+    def test_frontend_report_with_empty_patient_and_partial_failure(self):
+        prediction = {"label": "abnormal", "probability_abnormal": 0.8}
+        def handle(request):
+            if request.url.path == "/analyze":
+                return httpx.Response(200, json=AUDIO_RESULT)
+            if request.url.path == "/registry/predict":
+                return httpx.Response(200, json=prediction)
+            self.assertEqual(json.loads(request.content), {"prediction": prediction, "patient": ""})
+            return httpx.Response(503)
+        self.handler = handle
+        response = self.upload(data={"patient": "", "with_report": "true"})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["status"], "partial")
+        self.assertEqual(response.json()["prediction"], prediction)
+        self.assertIn("agent-orchestrator", response.json()["report_error"])
+
+    def test_status_reports_registry_readiness_and_orchestrator_liveness(self):
+        def handle(request):
+            if request.url.path == "/registry/ready":
+                return httpx.Response(503, json={"detail": "model unavailable"})
+            return httpx.Response(200, json={"status": "ok"})
+        self.handler = handle
+        response = self.client.get("/status")
+        self.assertEqual(response.status_code, 200)
+        self.assertFalse(response.json()["audio_engine"]["ok"])
+        self.assertTrue(response.json()["agent_orchestrator"]["ok"])
+
     def test_audio_and_rag_return_both_results(self):
         rag_result = {"query": "systolic murmur", "results": [
             {"text": "Guideline passage", "source": "esc.pdf", "page": 12, "score": 0.8}

@@ -121,6 +121,21 @@ def mfcc_to_vector(mfcc: np.ndarray):
     return vector
 
 
+def extract_features(mfcc: np.ndarray):
+    """Feature interface used by the MLflow benchmark models."""
+    # Older MLflow model artifacts import this module by its original name.
+    # Their window input is distinguishable from the local SVM's MFCC matrix.
+    if mfcc.ndim == 2 and mfcc.shape[1] == 10000:
+        from benchmark_audio_processing import extract_features as window_features
+        return window_features(mfcc)
+    return mfcc_to_vector(mfcc)
+
+
+def extract_logmel(windows: np.ndarray):
+    from benchmark_audio_processing import extract_logmel as window_logmel
+    return window_logmel(windows)
+
+
 def extract_feature_vector(file_path: str):
     """Shared training and inference entry point; preserves existing preprocessing."""
     return mfcc_to_vector(preprocess_audio(file_path)["mfcc"])

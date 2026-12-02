@@ -1,0 +1,6 @@
+# Send only what the frontend image needs.
+*
+!nginx.conf
+!index.html
+!style.css
+!app.js

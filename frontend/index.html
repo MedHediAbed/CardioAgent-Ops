@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CardioAgent-Ops</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h4l2-5 4 10 2-5h8"/></svg>
+      <span>CardioAgent-Ops</span>
+    </div>
+    <nav class="tabs" role="tablist">
+      <button class="tab active" data-view="analyze" role="tab">Analyze</button>
+      <button class="tab" data-view="status" role="tab">System</button>
+    </nav>
+    <div class="status-pills" id="status-pills" title="Service status"></div>
+  </header>
+
+  <main>
+    <!-- ------------------------------------------------------------ Analyze -->
+    <section id="view-analyze" class="view active">
+      <div class="grid">
+        <form id="analyze-form" class="card">
+          <h2>Heart-sound recording</h2>
+
+          <label id="dropzone" class="dropzone" for="file-input">
+            <input id="file-input" type="file" accept=".wav,audio/wav" hidden>
+            <strong>Drop a .wav file here</strong>
+            <span>or click to choose (PCG recording, up to 5 min and 10 MiB)</span>
+          </label>
+
+          <div id="file-info" class="file-info" hidden>
+            <div class="file-name" id="file-name"></div>
+            <audio id="player" controls></audio>
+          </div>
+
+          <label class="field">
+            <span>Patient information <em>(optional)</em></span>
+            <textarea id="patient" rows="3" placeholder="Age, sex, symptoms, history…"></textarea>
+          </label>
+
+          <label class="check">
+            <input type="checkbox" id="with-report" checked>
+            <span>Write the clinical note (LLM + ESC guidelines, can take several minutes)</span>
+          </label>
+
+          <button type="submit" id="analyze-btn" class="primary" disabled>Analyze</button>
+          <p class="hint">Screening aid only: the result does not replace a physician's diagnosis.</p>
+        </form>
+
+        <div id="result" class="result">
+          <div class="card empty" id="result-empty">
+            <p>The result of the analysis will appear here.</p>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ------------------------------------------------------------- System -->
+    <section id="view-status" class="view">
+      <div class="card">
+        <div class="card-head">
+          <h2>Services</h2>
+          <button class="ghost" id="refresh-status">Refresh</button>
+        </div>
+        <div id="status-list" class="status-list">Loading…</div>
+      </div>
+    </section>
+  </main>
+
+  <template id="result-template">
+    <div class="card verdict">
+      <div class="verdict-head">
+        <span class="badge" data-field="label"></span>
+        <span class="muted" data-field="file"></span>
+      </div>
+      <div class="probability">
+        <div class="probability-value"><span data-field="probability"></span><small>probability of abnormal</small></div>
+        <div class="meter"><div class="meter-fill"></div><div class="meter-threshold"></div></div>
+        <div class="meter-scale"><span>0%</span><span data-field="threshold"></span><span>100%</span></div>
+      </div>
+      <dl class="kv compact" data-field="details"></dl>
+    </div>
+
+    <div class="card">
+      <h3>Probability per 5 s window</h3>
+      <p class="muted">The recording is scored window by window (5 s, 50% overlap); its probability is the mean.</p>
+      <div class="chart" data-field="chart"></div>
+    </div>
+
+    <div class="card" data-field="note-card">
+      <div class="card-head">
+        <h3>Clinical note</h3>
+        <button class="ghost" data-action="print">Print</button>
+      </div>
+      <div data-field="note"></div>
+    </div>
+  </template>
+
+  <script src="app.js"></script>
+</body>
+</html>

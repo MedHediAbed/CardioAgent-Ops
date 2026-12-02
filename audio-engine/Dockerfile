@@ -7,6 +7,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --default-timeout=300 --retries 5 -r requirements.txt
 
 COPY *.py .
+COPY training/ ./training/
+COPY models/ ./models/
 
 EXPOSE 8000
 

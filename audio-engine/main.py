@@ -74,7 +74,7 @@ async def readiness():
     return {"status": "ready", **info}
 
 
-async def read_wav(file: UploadFile):
+async def read_wav(file: UploadFile, processor=None):
     if not file.filename or not file.filename.lower().endswith(".wav"):
         raise HTTPException(400, "A .wav file is required")
     content = await file.read(MAX_UPLOAD_BYTES + 1)
@@ -83,7 +83,7 @@ async def read_wav(file: UploadFile):
     if not content:
         raise HTTPException(400, "The WAV file is empty")
     try:
-        return await run_in_threadpool(preprocess_audio, io.BytesIO(content))
+        return await run_in_threadpool(processor or preprocess_audio, io.BytesIO(content))
     except (ValueError, RuntimeError, OSError, EOFError) as exc:
         LOG.info("Rejected invalid WAV: %s", exc)
         raise HTTPException(400, "Invalid WAV: audio must be finite, nonempty and at most 300 seconds") from exc
@@ -114,3 +114,42 @@ async def analyze_audio(file: UploadFile = File(...), include_prediction: bool =
 async def predict_audio(file: UploadFile = File(...)):
     result = await read_wav(file)
     return await classify(mfcc_to_vector(result["mfcc"]), file.filename)
+
+
+@app.get("/model")
+def registry_model_info():
+    from model_registry import model_status
+    return model_status()
+
+
+@app.get("/registry/ready")
+async def registry_readiness():
+    from model_registry import get_model, model_status
+    model = await run_in_threadpool(get_model)
+    if model is None:
+        raise HTTPException(503, "Compatible MLflow production model is unavailable")
+    return {"status": "ready", **model_status()}
+
+
+@app.post("/model/reload")
+def registry_reload():
+    from model_registry import model_status, reload_model
+    reload_model()
+    return model_status()
+
+
+@app.post("/registry/predict")
+async def registry_predict(file: UploadFile = File(...)):
+    """Predict with the MLflow production model and return its probability."""
+    from model_registry import predict
+    from benchmark_audio_processing import preprocess_audio as preprocess_benchmark
+    result = await read_wav(file, preprocess_benchmark)
+    try:
+        prediction = await run_in_threadpool(predict, result["windows"])
+    except Exception as exc:
+        LOG.warning("Registry inference failed: %s", exc)
+        raise HTTPException(503, "MLflow model inference failed") from exc
+    if prediction is None:
+        raise HTTPException(503, "MLflow production model is unavailable")
+    prediction["duration_s"] = result["duration_s"]
+    return prediction

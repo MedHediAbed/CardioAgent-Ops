@@ -1,4 +1,64 @@
 # CardioAgent-Ops
+## Web interface
+
+After starting the platform with `docker compose up --build -d`, open
+http://localhost:3000 (or set `FRONTEND_PORT`). The interface sends WAV files
+through the gateway and can request a clinical note with optional patient
+context. The model prediction is available when the note is not requested;
+if report generation fails, the prediction and an error are shown separately.
+The System page checks registry readiness and orchestrator liveness; the latter
+does not prove that the LLM and RAG are ready. WAV uploads are limited to
+10 MiB and recordings to 5 minutes by default.
+
+The report displays the analyst, cardiology recommendations, retrieved
+citations and audit verdict. The MLflow production model, indexed documents and
+Ollama model described below are required for the complete report.
+
+## Orchestrated report and MLflow
+
+The optional report path connects the gateway, audio engine, MLflow model
+registry, agent orchestrator, RAG engine, Qdrant and Ollama. The gateway first
+preprocesses the WAV, then obtains a probability from the MLflow `production`
+model, and sends it with the patient context to the orchestrator. The
+orchestrator retrieves ESC passages through the RAG service and logs inference
+metadata to MLflow. It returns its analyst, cardiologist and audit outputs.
+The pre-existing local SVM provides uncalibrated margins, so it is not used as
+a substitute for the probability required by this report path.
+
+Start Docker Desktop, then run `docker compose up --build -d`. Ollama's model
+download can take time; check `docker compose logs -f llm-pull`. Put ESC
+documents in `rag-engine/docs/` and run `curl.exe -X POST http://localhost:8003/ingest`.
+The report also requires a compatible model registered in MLflow with the
+`production` alias. For example, to train using the dataset mounted by Compose:
+
+```powershell
+docker compose run --rm audio-engine python train.py data/train
+docker compose run --rm audio-engine python select_model.py --promote
+curl.exe -X POST http://localhost:8002/model/reload
+curl.exe -X POST http://localhost:8000/analyze_pcg -F "file=@audio-engine/test.wav" -F "patient=Adult with shortness of breath"
+```
+
+Training can take substantial time. The benchmark groups files by a filename
+convention; verify patient identities independently before relying on its
+patient-level split. No trained model or guideline PDFs are included in Git.
+The benchmark uses 5-second overlapping windows, band-pass filtering and
+source-balanced training; its model artifacts are not interchangeable with the
+local 26-feature SVM. The registry serving path accepts models tagged with the
+`v2-source-balanced` recipe. A previously trained artifact may require its exact
+training library versions; the historical validation report is not evidence
+that an artifact is installed in this checkout. To validate the registry and
+audio HTTP path, run `python validate.py <dataset> --api http://localhost:8002`
+in an environment with the benchmark dependencies installed.
+Without a registered model the report request fails; it does not fabricate a
+prediction. Audio-only and explicit `query` requests remain available as
+described below. The report result appears under `report`; its audit must be
+reviewed. Service startup and a downloaded LLM alone do not establish clinical
+validity.
+
+MLflow is at http://localhost:5000 and the orchestrator documentation at
+http://localhost:8004/docs. MLflow storage is in `mlflow-server/mlflow-data/`.
+Use `REPORT_TIMEOUT_SECONDS` to configure the gateway's report timeout.
+
 Standalone Service 3/5 setup, contracts and remaining delivery checks:
 [SERVICE_HANDOFF.md](SERVICE_HANDOFF.md).
 
@@ -14,9 +74,9 @@ Le RAG communique avec Qdrant pour retrouver les passages ESC.
 
 Le moteur audio effectue le pretraitement et l'extraction MFCC; `/predict` permet
 la prediction SVM lorsqu'un modele entraine est disponible. La gateway appelle
-encore `/analyze` sans prediction. Le raccordement de la classification et la
-generation d'un rapport par LLM restent a realiser par l'integrateur.
-La recherche RAG utilise donc la question fournie par l'utilisateur.
+`/analyze` sans prediction pour le parcours audio et recherche facultative. Le
+parcours de rapport avec `patient` utilise le modele MLflow et l'orchestrateur,
+comme indique ci-dessus. La recherche RAG directe utilise la question fournie.
 
 ### Demarrage avec Docker
 
