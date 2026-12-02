@@ -155,20 +155,20 @@ def table_markdown(table: pd.DataFrame):
 
 
 def plot_table(table: pd.DataFrame, path: Path):
-    columns = ["Rank", "Model", "Family"] + list(METRICS.values())
+    columns = ["Rank", "Model", "Family"] + [label.replace(" (", chr(10) + "(") for label in METRICS.values()]
     cells = [
         [str(rank), row.model, row.family] + [f"{getattr(row, m):.3f} ± {getattr(row, m + '_std'):.3f}" for m in METRICS]
         for rank, row in enumerate(table.itertuples(), start=1)
     ]
 
-    figure, axes = plt.subplots(figsize=(13, 0.5 + 0.45 * len(cells)))
+    figure, axes = plt.subplots(figsize=(17, 1.2 + 0.5 * len(cells)))
     axes.axis("off")
 
     chart = axes.table(cellText=cells, colLabels=columns, loc="center", cellLoc="center")
     chart.auto_set_font_size(False)
     chart.set_fontsize(10)
-    chart.scale(1, 1.6)
-    chart.auto_set_column_width([0, 1, 2])
+    chart.scale(1, 1.8)
+    chart.auto_set_column_width(list(range(len(columns))))
 
     for (row, _), cell in chart.get_celld().items():
         cell.set_edgecolor(GRID)
@@ -176,12 +176,13 @@ def plot_table(table: pd.DataFrame, path: Path):
 
         if row == 0:
             cell.set_text_props(weight="bold", color=TEXT)
+            cell.set_height(cell.get_height() * 1.6)
             cell.set_facecolor("#f1f0ec")
         elif row == 1:
             cell.set_text_props(weight="bold")   # best model
 
     axes.set_title("Heart-sound classification - 3-fold cross-validation (mean ± std)", pad=12)
-    figure.savefig(path)
+    figure.savefig(path, bbox_inches="tight")
     plt.close(figure)
 
 
