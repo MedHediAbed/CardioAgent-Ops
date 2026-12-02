@@ -72,13 +72,15 @@ def latest_comparable_runs(client: MlflowClient):
     return runs, reference
 
 
-def select(promote: bool, force: bool):
+def select(promote: bool, force: bool, allow_missing: bool = False):
     client = MlflowClient()
     runs, reference = latest_comparable_runs(client)
 
     missing = [name for name in ALL_MODELS if name not in runs]
 
-    if missing:
+    if missing and allow_missing:
+        print(f"Not trained yet, left out of the selection: {', '.join(missing)}")
+    elif missing:
         raise SystemExit(f"Not trained yet on this data/folds/preprocessing ({reference['folds_sha']}): "
                          f"{', '.join(missing)}. Run train.py --models {' '.join(missing)}")
 
@@ -138,6 +140,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Register the best heart-sound model")
     parser.add_argument("--promote", action="store_true", help=f"Point the '{MODEL_ALIAS}' alias to the best model")
     parser.add_argument("--force", action="store_true", help="Promote even if the current production model scored better")
+    parser.add_argument("--allow-missing", action="store_true",
+                        help="Select among the models already trained (e.g. while a CNN is still training)")
     args = parser.parse_args()
 
-    select(args.promote, args.force)
+    select(args.promote, args.force, args.allow_missing)

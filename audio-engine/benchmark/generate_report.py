@@ -20,6 +20,7 @@ in the test set, i.e. by a model that never saw it (nor its patient).
 The results folder is also logged to MLflow, in a "benchmark-report" run.
 MLflow server: MLFLOW_TRACKING_URI (default: http://localhost:5000).
 """
+import argparse
 import os
 import sys
 from datetime import datetime
@@ -455,7 +456,7 @@ def source_section(results: list[dict]):
     return lines
 
 
-def write_report(parent, results: list[dict], table: pd.DataFrame, figures: dict, production):
+def write_report(parent, results: list[dict], table: pd.DataFrame, figures: dict, production, pending=()):
     params = parent.data.params
     best = results[0]
     best_name = MODELS[best["name"]][0]
@@ -477,7 +478,12 @@ def write_report(parent, results: list[dict], table: pd.DataFrame, figures: dict
         "",
         "## Summary",
         "",
-        f"- 5 classifiers (3 ML, 2 DL) were compared on the **whole dataset**: {params.get('n_recordings')} recordings "
+    ] + ([
+        f"> **Partial report:** {', '.join(MODELS[name][0] for name in pending)} still training on the same folds, "
+        "not included below. The report is regenerated with every model once the training ends.",
+        ""
+    ] if pending else []) + [
+        f"- {len(results)} classifiers ({sum(MODELS[r['name']][1] == 'ML' for r in results)} ML, {sum(MODELS[r['name']][1] == 'DL' for r in results)} DL) were compared on the **whole dataset**: {params.get('n_recordings')} recordings "
         f"({params.get('audio_hours')} h of audio), with the same patient-grouped {params.get('n_folds')}-fold "
         "cross-validation, the same preprocessing and the same metric.",
         f"- **{best_name} wins** with a source-balanced MAcc of {best['metrics']['macc_balanced']:.3f} "
@@ -649,7 +655,11 @@ def main():
 
     missing = [name for name in MODELS if name not in runs]
 
-    if missing:
+    parser = argparse.ArgumentParser(description="Benchmark report of the heart-sound models")
+    parser.add_argument("--allow-missing", action="store_true", help="Report the models already trained")
+    args = parser.parse_args()
+
+    if missing and not args.allow_missing:
         raise SystemExit(f"Not trained yet on the same data/folds/preprocessing: {', '.join(missing)}")
 
     results = load_model_runs(client, runs)
@@ -674,7 +684,7 @@ def main():
         "loss": plot_training_loss(results, RESULTS_DIR / "training_loss.png")
     }
 
-    write_report(parent, results, table, figures, production_version(client))
+    write_report(parent, results, table, figures, production_version(client), missing)
 
     # Keep the report in MLflow, tagged with the runs it describes
     mlflow.set_experiment(EXPERIMENT_NAME)
