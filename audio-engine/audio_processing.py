@@ -164,6 +164,20 @@ def extract_mfcc(windows: np.ndarray):
     ]).astype(np.float32)
 
 
+def extract_logmel(windows: np.ndarray):
+    """
+    (n, 10000) windows -> (n, 32, 251) log-mel spectrograms in dB (input of the 2D-CNN):
+    the time-frequency "image" of the window, 32 mel bands between 25 and 400 Hz.
+    """
+
+    frame = {key: MFCC_PARAMS[key] for key in ("n_fft", "win_length", "hop_length", "n_mels", "fmin", "fmax")}
+
+    return np.concatenate([
+        librosa.power_to_db(librosa.feature.melspectrogram(y=batch, sr=TARGET_SAMPLE_RATE, **frame), ref=1.0, top_db=None)
+        for batch in _batches(windows)
+    ]).astype(np.float32)
+
+
 def extract_features(windows: np.ndarray):
     """
     (n, 10000) windows -> (n, 62) feature vectors (input of the ML models):

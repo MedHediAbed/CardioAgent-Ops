@@ -55,6 +55,7 @@ MODELS = {
 }
 
 METRICS = {
+    "macc_balanced": "MAcc (balanced)",
     "macc": "MAcc",
     "sensitivity": "Sensitivity",
     "specificity": "Specificity",
@@ -112,13 +113,13 @@ def load_model_runs(client: MlflowClient, runs: dict):
             "metrics": run.data.metrics,
             "params": run.data.params,
             "fingerprints": {tag: run.data.tags[tag] for tag in ("data_sha", "folds_sha", "preprocessing_sha")},
-            "fold_macc": history("fold_macc"),
+            "fold_macc": history("fold_macc_balanced"),
             "train_loss": history("final_train_loss"),
             "oof": pd.read_csv(oof_path)
         })
 
     # Best first (selection metric of train.py)
-    return sorted(results, key=lambda r: r["metrics"]["macc"], reverse=True)
+    return sorted(results, key=lambda r: r["metrics"]["macc_balanced"], reverse=True)
 
 
 # ---------------------------------------------------------------- table
@@ -190,11 +191,11 @@ def plot_metrics(results: list[dict], path: Path):
     One panel per metric, same model order and colors in every panel.
     """
 
-    shown = ["macc", "sensitivity", "specificity", "roc_auc"]
+    shown = ["macc_balanced", "macc", "sensitivity", "specificity", "roc_auc"]
     names = [MODELS[r["name"]][0] for r in results][::-1]
     colors = [MODELS[r["name"]][2] for r in results][::-1]
 
-    figure, axes = plt.subplots(1, len(shown), figsize=(15, 3.6), sharey=True)
+    figure, axes = plt.subplots(1, len(shown), figsize=(18, 3.6), sharey=True)
 
     for ax, metric in zip(axes, shown):
         values = [r["metrics"][metric] for r in results][::-1]
@@ -245,7 +246,7 @@ def plot_confusion_matrices(results: list[dict], path: Path):
         ax.set_yticks([0, 1], ["normal", "abnormal"])
         ax.set_xlabel("Predicted")
         ax.set_ylabel("True")
-        ax.set_title(f"{MODELS[result['name']][0]}\nMAcc {result['metrics']['macc']:.3f}", fontsize=10)
+        ax.set_title(f"{MODELS[result['name']][0]}\nbalanced MAcc {result['metrics']['macc_balanced']:.3f}", fontsize=10)
 
         for spine in ax.spines.values():
             spine.set_visible(False)
@@ -298,8 +299,8 @@ def plot_folds(results: list[dict], path: Path):
         ax.hlines(np.mean(values), x - 0.25, x + 0.25, color=TEXT, linewidth=2, zorder=4)
 
     ax.set_xticks(range(len(results)), [MODELS[r["name"]][0] for r in results])
-    ax.set_ylabel("MAcc")
-    ax.set_title("MAcc of each fold (dots) and mean (bar)")
+    ax.set_ylabel("Balanced MAcc")
+    ax.set_title("Balanced MAcc of each fold (dots) and mean (bar)")
     ax.grid(axis="y", color=GRID, linewidth=0.8)
     ax.set_axisbelow(True)
 
@@ -415,6 +416,45 @@ def library_versions():
     return ", ".join(versions)
 
 
+def source_section(results: list[dict]):
+    """
+    Specificity / sensitivity of every model in every recording source (out-of-fold).
+    """
+
+    if "source" not in results[0]["oof"].columns:
+        return []
+
+    sources = sorted(results[0]["oof"]["source"].unique())
+    lines = [
+        "## Recording sources",
+        "",
+        "The recordings come from 8 sources (file name prefix). A model that only recognizes the largest source "
+        "(`e`, 2/3 of the normal recordings) can reach a good overall MAcc while flagging most normal hearts of "
+        "the other sources as abnormal. Out-of-fold results per source:",
+        ""
+    ]
+
+    for label, title in ((0, "Specificity (normal recordings classified normal)"),
+                         (1, "Sensitivity (abnormal recordings classified abnormal)")):
+        lines += [f"**{title}**", "",
+                  "| Source | n | " + " | ".join(MODELS[r["name"]][0] for r in results) + " |",
+                  "|---|---|" + "---|" * len(results)]
+
+        for source in sources:
+            cells = []
+            for result in results:
+                oof = result["oof"]
+                subset = oof[(oof["source"] == source) & (oof["label"] == label)]
+                correct = (subset["probability_abnormal"] >= 0.5) == bool(label)
+                cells.append(f"{correct.mean():.2f}" if len(subset) else "-")
+            n = int(((results[0]["oof"]["source"] == source) & (results[0]["oof"]["label"] == label)).sum())
+            lines.append(f"| {source} | {n} | " + " | ".join(cells) + " |")
+
+        lines.append("")
+
+    return lines
+
+
 def write_report(parent, results: list[dict], table: pd.DataFrame, figures: dict, production):
     params = parent.data.params
     best = results[0]
@@ -440,9 +480,14 @@ def write_report(parent, results: list[dict], table: pd.DataFrame, figures: dict
         f"- 5 classifiers (3 ML, 2 DL) were compared on the **whole dataset**: {params.get('n_recordings')} recordings "
         f"({params.get('audio_hours')} h of audio), with the same patient-grouped {params.get('n_folds')}-fold "
         "cross-validation, the same preprocessing and the same metric.",
-        f"- **{best_name} wins** with MAcc {best['metrics']['macc']:.3f} ± {best['metrics'].get('macc_std', 0):.3f} "
-        f"(sensitivity {best['metrics']['sensitivity']:.3f}, specificity {best['metrics']['specificity']:.3f}), "
-        f"ahead of {MODELS[runner_up['name']][0]} ({runner_up['metrics']['macc']:.3f}).",
+        f"- **{best_name} wins** with a source-balanced MAcc of {best['metrics']['macc_balanced']:.3f} "
+        f"± {best['metrics'].get('macc_balanced_std', 0):.3f} (MAcc {best['metrics']['macc']:.3f}, sensitivity "
+        f"{best['metrics']['sensitivity']:.3f}, specificity {best['metrics']['specificity']:.3f}), "
+        f"ahead of {MODELS[runner_up['name']][0]} ({runner_up['metrics']['macc_balanced']:.3f}).",
+        "- The dataset mixes 8 recording sources (hospitals / stethoscopes) and one of them holds 2/3 of the normal "
+        "recordings. A first benchmark showed that the models were partly recognizing that source instead of the "
+        "heart sounds (see *Recording sources*). The models are therefore trained with every (source, label) group "
+        "weighted equally, and ranked on the **source-balanced MAcc**.",
         f"- After cross-validation, every model was retrained on **100% of the data**; the final {best_name} is served "
         f"by the audio-engine from the MLflow registry: `{MODEL_NAME}@{MODEL_ALIAS}` = {production_text}.",
         f"- Total compute: {total_cv_min:.0f} min of cross-validation + {total_final_min:.0f} min of final training "
@@ -462,21 +507,25 @@ def write_report(parent, results: list[dict], table: pd.DataFrame, figures: dict
         f"- **Evaluation:** {params.get('n_folds')}-fold cross-validation grouped by patient "
         "(each fold: ~66% train / ~34% test, a patient is never in both). The models learn on windows and "
         "are scored per recording (mean probability of its windows, threshold 0.5), like the audio-engine.",
-        "- **Selection metric:** MAcc = (sensitivity + specificity) / 2, the PhysioNet/CinC 2016 score. "
-        "Accuracy is misleading here: always answering \"normal\" already scores ~77%.",
+        "- **Selection metric:** source-balanced MAcc = (sensitivity + specificity) / 2, the PhysioNet/CinC 2016 "
+        "score, where sensitivity and specificity give the same weight to every recording source. Accuracy is "
+        "misleading here: always answering \"normal\" already scores ~77%.",
+        "- **Training:** every (source, label) group has the same total weight (sample weights for the ML models, "
+        "weighted loss for the CNNs); the windows of a recording share its weight.",
         "",
         "| Model | Family | Input |",
         "|---|---|---|",
         "| Random Forest, SVM, XGBoost | ML | 62 features per window: mean + std of 13 MFCCs, their 13 deltas "
         "and 5 spectral descriptors |",
         "| 1D-CNN | DL | filtered window (10 000 samples) |",
-        "| 2D-CNN | DL | MFCC matrix (13 × 251) |",
+        "| 2D-CNN | DL | log-mel spectrogram (32 mel bands × 251 frames), 3 double-conv blocks |",
         "",
         "## Results",
         "",
         table_markdown(table),
         "",
-        f"**Best model: {best_name}** (MAcc {best['metrics']['macc']:.3f} ± {best['metrics'].get('macc_std', 0):.3f}). "
+        f"**Best model: {best_name}** (balanced MAcc {best['metrics']['macc_balanced']:.3f} "
+        f"± {best['metrics'].get('macc_balanced_std', 0):.3f}). "
         f"Registry `{MODEL_NAME}@{MODEL_ALIAS}`: {production_text}.",
         "",
         "![Table](benchmark_table.png)",
@@ -485,7 +534,7 @@ def write_report(parent, results: list[dict], table: pd.DataFrame, figures: dict
         "",
         "![Sensitivity / specificity](sensitivity_specificity.png)",
         "",
-        "### MAcc per fold",
+        "### Balanced MAcc per fold",
         "",
         "| Model | " + " | ".join(f"Fold {i + 1}" for i in range(len(best["fold_macc"]))) + " | Mean ± std |",
         "|---|" + "---|" * (len(best["fold_macc"]) + 1)
@@ -493,9 +542,10 @@ def write_report(parent, results: list[dict], table: pd.DataFrame, figures: dict
 
     for result in results:
         lines.append(f"| {MODELS[result['name']][0]} | " + " | ".join(f"{v:.3f}" for v in result["fold_macc"])
-                     + f" | {result['metrics']['macc']:.3f} ± {result['metrics'].get('macc_std', 0):.3f} |")
+                     + f" | {result['metrics']['macc_balanced']:.3f} ± {result['metrics'].get('macc_balanced_std', 0):.3f} |")
 
     lines += ["", "![Stability across folds](folds_macc.png)", ""]
+    lines += source_section(results)
 
     lines += [
         "## Errors (out-of-fold, threshold 0.5)",
@@ -522,8 +572,7 @@ def write_report(parent, results: list[dict], table: pd.DataFrame, figures: dict
         "## Decision threshold",
         "",
         "All models are compared at the same threshold (0.5). The ROC-AUC measures the ranking quality "
-        "independently of the threshold: the 5 models are close (0.92), so the differences in MAcc come largely "
-        "from how well 0.5 suits each model. The best out-of-fold threshold below is **for information only**: "
+        "independently of the threshold. The best out-of-fold threshold below is **for information only**: "
         "it is chosen on the test predictions, so its MAcc is optimistic and was not used for the selection.",
         "",
         "| Model | MAcc @ 0.5 | ROC-AUC | Best OOF threshold | MAcc @ best threshold (optimistic) |",
