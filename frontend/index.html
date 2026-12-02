@@ -14,7 +14,6 @@
     </div>
     <nav class="tabs" role="tablist">
       <button class="tab active" data-view="analyze" role="tab">Analyze</button>
-      <button class="tab" data-view="benchmark" role="tab">Model &amp; benchmark</button>
       <button class="tab" data-view="status" role="tab">System</button>
     </nav>
     <div class="status-pills" id="status-pills" title="Service status"></div>
@@ -57,29 +56,6 @@
             <p>The result of the analysis will appear here.</p>
           </div>
         </div>
-      </div>
-    </section>
-
-    <!-- ------------------------------------------------- Model & benchmark -->
-    <section id="view-benchmark" class="view">
-      <div class="card" id="model-card">
-        <h2>Production model</h2>
-        <div id="model-info" class="kv">Loading…</div>
-      </div>
-
-      <div class="card">
-        <div class="card-head">
-          <h2>Benchmark of the 5 models</h2>
-          <a class="link" href="benchmark/report.md" target="_blank" rel="noopener">report.md</a>
-        </div>
-        <p class="muted">3784 recordings, 3-fold cross-validation grouped by patient, scored per recording.
-          Selection metric: MAcc = (sensitivity + specificity) / 2. Mean ± std over the folds.</p>
-        <div class="table-wrap"><table id="benchmark-table"></table></div>
-      </div>
-
-      <div class="card">
-        <h2>Full report</h2>
-        <article id="report" class="markdown">Loading…</article>
       </div>
     </section>
 

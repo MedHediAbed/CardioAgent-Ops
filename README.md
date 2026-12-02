@@ -91,8 +91,6 @@ latency and token counts. Traces are tagged with `prompt_version`,
   verdict, the probability of "abnormal", the probability of every 5 s window, and the clinical
   note written by the agent (LLM + ESC guidelines) with its sources. If the LLM is not running,
   the prediction is still shown. *Print* gives a clean page with the result.
-- **Model & benchmark** - the production model (from the MLflow registry) and the full benchmark
-  report of the 5 models ([audio-engine/benchmark/results/report.md](audio-engine/benchmark/results/report.md)).
 - **System** - state of the audio-engine (model loaded?) and of the agent-orchestrator (LLM, RAG).
 
 The UI only talks to the api-gateway (nginx proxies `/api/` to it). Port: `FRONTEND_PORT` (default 3000).

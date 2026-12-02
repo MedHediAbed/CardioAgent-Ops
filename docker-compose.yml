@@ -12,7 +12,7 @@
 # Inside the network, services call each other by name, e.g. http://rag-engine:8000
 services:
 
-  # Web UI: upload a recording, see the prediction / clinical note, the model benchmark
+  # Web UI: upload a recording, see the prediction / clinical note
   frontend:
     build:
       context: .
