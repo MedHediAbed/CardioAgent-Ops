@@ -23,7 +23,7 @@ from model_registry import MODEL_ALIAS, MODEL_NAME
 from train import EXPERIMENT_NAME, SELECTION_METRIC, THRESHOLD
 
 
-COMPARABILITY_TAGS = ("data_sha", "folds_sha", "preprocessing_sha")
+COMPARABILITY_TAGS = ("recipe", "data_sha", "folds_sha", "preprocessing_sha")
 
 
 def latest_comparable_runs(client: MlflowClient):

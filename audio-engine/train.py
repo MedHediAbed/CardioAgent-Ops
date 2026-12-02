@@ -30,6 +30,7 @@ MLflow (MLFLOW_TRACKING_URI, default: http://localhost:5000):
 """
 import argparse
 import hashlib
+import re
 import sys
 import time
 from importlib.metadata import PackageNotFoundError, version
@@ -52,7 +53,12 @@ THRESHOLD = 0.5
 
 # PhysioNet/CinC 2016 score: mean of sensitivity and specificity.
 # Accuracy alone is misleading here: predicting "normal" for everyone already gives 77%.
-SELECTION_METRIC = "macc"
+# "Balanced" = sensitivity and specificity averaged over the recording sources, so a
+# model cannot score well by only getting the largest (and easiest) source right.
+SELECTION_METRIC = "macc_balanced"
+
+# Bump when the training recipe changes: select_model.py never compares runs of different recipes
+RECIPE = "v2-source-balanced"
 
 # Files shipped with the logged model, so MLflow can unpickle HeartSoundModel anywhere
 CODE_PATHS = [
@@ -67,6 +73,36 @@ def patient_id(wav_path: Path):
     """
 
     return wav_path.stem.rsplit("_", 1)[0]
+
+
+def recording_source(wav_path: Path):
+    """
+    Hospital / stethoscope the recording comes from, read from its file name:
+    a0001.wav ... f0001.wav -> "a" ... "f" (PhysioNet 2016 training sets),
+    201101151127.wav -> "dated", 112_1306243000964_A.wav -> "patient-site".
+    """
+
+    name = wav_path.name
+
+    if re.fullmatch(r"[a-z]\d{4,5}\.wav", name):
+        return name[0]
+
+    if re.fullmatch(r"\d{12}\.wav", name):
+        return "dated"
+
+    return "patient-site"
+
+
+def balance_weights(groups: np.ndarray):
+    """
+    One weight per sample so that every group (source x label) has the same total
+    weight; mean weight = 1.
+    """
+
+    _, inverse, counts = np.unique(groups, return_inverse=True, return_counts=True)
+    weights = 1.0 / counts[inverse]
+
+    return weights / weights.mean()
 
 
 def fingerprint(lines: list[str]):
@@ -84,7 +120,7 @@ def load_dataset(data_dir: str):
     """
 
     windows, window_recording = [], []
-    recordings = {"file": [], "label": [], "patient": [], "duration_s": []}
+    recordings = {"file": [], "label": [], "patient": [], "source": [], "duration_s": []}
     data_lines = []
 
     for class_name, label in CLASSES.items():
@@ -114,6 +150,7 @@ def load_dataset(data_dir: str):
             recordings["file"].append(f"{class_name}/{wav_path.name}")
             recordings["label"].append(label)
             recordings["patient"].append(patient_id(wav_path))
+            recordings["source"].append(recording_source(wav_path))
             recordings["duration_s"].append(result["duration_s"])
             data_lines.append(f"{class_name}/{wav_path.name},{wav_path.stat().st_size}")
 
@@ -140,10 +177,11 @@ def make_folds(recordings: dict):
     return folds, fold_of
 
 
-def evaluate(labels: np.ndarray, probabilities: np.ndarray):
+def evaluate(labels: np.ndarray, probabilities: np.ndarray, sources: np.ndarray):
     """
     Recording-level screening metrics: missing an abnormal heart (sensitivity)
     is worse than a false alarm (specificity).
+    The "_balanced" metrics weight every source equally within each class.
     """
 
     predictions = (probabilities >= THRESHOLD).astype(int)
@@ -151,7 +189,15 @@ def evaluate(labels: np.ndarray, probabilities: np.ndarray):
     sensitivity = recall_score(labels, predictions, pos_label=1, zero_division=0)
     specificity = recall_score(labels, predictions, pos_label=0, zero_division=0)
 
+    weights = balance_weights(np.char.add(sources.astype(str), labels.astype(str)))
+    sensitivity_balanced = recall_score(labels, predictions, pos_label=1, sample_weight=weights, zero_division=0)
+    specificity_balanced = recall_score(labels, predictions, pos_label=0, sample_weight=weights, zero_division=0)
+
     return {
+        "macc_balanced": (sensitivity_balanced + specificity_balanced) / 2,
+        "sensitivity_balanced": sensitivity_balanced,
+        "specificity_balanced": specificity_balanced,
+        "roc_auc_balanced": roc_auc_score(labels, probabilities, sample_weight=weights),
         "macc": (sensitivity + specificity) / 2,
         "sensitivity": sensitivity,
         "specificity": specificity,
@@ -199,6 +245,17 @@ def run_model(name: str, params: dict, inputs: np.ndarray, windows: np.ndarray,
     window_labels = labels[window_recording]
     n_recordings = len(labels)
 
+    # Every (source, label) group weighs the same in training, at the recording level:
+    # the windows of a recording share its weight
+    recording_groups = np.char.add(recordings["source"].astype(str), labels.astype(str))
+    window_counts = np.bincount(window_recording, minlength=n_recordings)
+
+    def window_weights(recording_index: np.ndarray, selected_windows: np.ndarray):
+        recording_weights = np.zeros(n_recordings)
+        recording_weights[recording_index] = balance_weights(recording_groups[recording_index])
+        weights = (recording_weights[window_recording] / window_counts[window_recording])[selected_windows]
+        return weights / weights.mean()
+
     with mlflow.start_run(run_name=name, nested=True) as run:
         mlflow.set_tags({**tags, "model_family": "ml" if name in ML_MODELS else "dl"})
         mlflow.log_params(params)
@@ -215,13 +272,13 @@ def run_model(name: str, params: dict, inputs: np.ndarray, windows: np.ndarray,
             test_windows = ~train_windows
 
             model = train_model(name, params, inputs[train_windows], window_labels[train_windows],
-                                log_prefix=f"fold{fold}_")
+                                window_weights(train_recordings, train_windows), log_prefix=f"fold{fold}_")
 
             probabilities = recording_probabilities(
                 model.predict_inputs(inputs[test_windows]), window_recording[test_windows], n_recordings
             )[test_recordings]
 
-            metrics = evaluate(labels[test_recordings], probabilities)
+            metrics = evaluate(labels[test_recordings], probabilities, recordings["source"][test_recordings])
             oof_probabilities[test_recordings] = probabilities
 
             # step = fold number -> one curve per metric in the MLflow UI
@@ -229,7 +286,8 @@ def run_model(name: str, params: dict, inputs: np.ndarray, windows: np.ndarray,
                 mlflow.log_metric(f"fold_{metric}", value, step=fold)
 
             fold_metrics.append(metrics)
-            print(f"  {name} fold {fold}: macc={metrics['macc']:.3f} auc={metrics['roc_auc']:.3f} "
+            print(f"  {name} fold {fold}: macc_balanced={metrics['macc_balanced']:.3f} "
+                  f"macc={metrics['macc']:.3f} auc={metrics['roc_auc']:.3f} "
                   f"({train_windows.sum()} train / {test_windows.sum()} test windows)", flush=True)
 
         if np.isnan(oof_probabilities).any():
@@ -247,16 +305,18 @@ def run_model(name: str, params: dict, inputs: np.ndarray, windows: np.ndarray,
 
         # Out-of-fold predictions: every recording scored by the model that never saw it (nor its patient).
         # Used by benchmark/ for the confusion matrices and ROC curves.
-        rows = ["file,patient,fold,label,probability_abnormal"] + [
-            f"{file},{patient},{fold},{label},{probability:.6f}"
-            for file, patient, fold, label, probability
-            in zip(recordings["file"], recordings["patient"], fold_of, labels, oof_probabilities)
+        rows = ["file,patient,source,fold,label,probability_abnormal"] + [
+            f"{file},{patient},{source},{fold},{label},{probability:.6f}"
+            for file, patient, source, fold, label, probability
+            in zip(recordings["file"], recordings["patient"], recordings["source"], fold_of, labels, oof_probabilities)
         ]
         mlflow.log_text("\n".join(rows), "oof_predictions.csv")
 
         # Model to deploy: same recipe, trained on every window of every recording
         start_time = time.perf_counter()
-        final_model = train_model(name, params, inputs, window_labels, log_prefix="final_")
+        all_windows = np.ones(len(window_recording), dtype=bool)
+        final_model = train_model(name, params, inputs, window_labels,
+                                  window_weights(np.arange(n_recordings), all_windows), log_prefix="final_")
         mlflow.log_metric("final_train_time_s", time.perf_counter() - start_time)
 
         example = windows[:2]
@@ -278,7 +338,7 @@ def print_comparison(results: list[dict]):
     Markdown table, printed and saved in the parent run.
     """
 
-    columns = ["macc", "sensitivity", "specificity", "accuracy", "f1", "roc_auc"]
+    columns = ["macc_balanced", "macc", "sensitivity", "specificity", "accuracy", "f1", "roc_auc"]
     lines = [
         "| model | " + " | ".join(columns) + " |",
         "|---|" + "---|" * len(columns)
@@ -323,6 +383,8 @@ def compare(data_dir: str, models: list[str], epochs: int | None):
     folds, fold_of = make_folds(recordings)
     folds_sha = fingerprint([f"{file},{fold}" for file, fold in zip(recordings["file"], fold_of)])
 
+    sources, counts = np.unique(recordings["source"], return_counts=True)
+    print("Sources: " + ", ".join(f"{source}={count}" for source, count in zip(sources, counts)))
     print(f"{len(labels)} recordings ({recordings['duration_s'].sum() / 3600:.1f} h of audio), "
           f"{len(set(patients))} patients, {labels.sum()} abnormal -> {len(windows)} windows of 5 s")
 
@@ -334,6 +396,7 @@ def compare(data_dir: str, models: list[str], epochs: int | None):
 
     # Tags shared by every run: select_model.py only compares runs with the same ones
     tags = {
+        "recipe": RECIPE,
         "data_sha": recordings["data_sha"],
         "folds_sha": folds_sha,
         "preprocessing_sha": fingerprint([f"{k}={v}" for k, v in sorted(preprocessing_config().items())])
