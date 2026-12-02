@@ -1,0 +1,7 @@
+# The build context is the repository root: send only what the image needs
+*
+!frontend/nginx.conf
+!frontend/index.html
+!frontend/style.css
+!frontend/app.js
+!audio-engine/benchmark/results/

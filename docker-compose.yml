@@ -1,6 +1,7 @@
 # CardioAgent-Ops — whole platform
 #   docker compose up --build
 #
+#   frontend (web UI)   http://localhost:3000
 #   api-gateway         http://localhost:8000/docs   (Service 5)
 #   audio-engine        http://localhost:8002/docs   (Service 3)
 #   rag-engine          http://localhost:8003/docs   (RAG)
@@ -10,6 +11,18 @@
 #
 # Inside the network, services call each other by name, e.g. http://rag-engine:8000
 services:
+
+  # Web UI: upload a recording, see the prediction / clinical note, the model benchmark
+  frontend:
+    build:
+      context: .
+      dockerfile: frontend/Dockerfile
+    ports:
+      - "${FRONTEND_PORT:-3000}:80"
+    depends_on:
+      - api-gateway
+    networks:
+      - cardio-net
 
   api-gateway:
     build: ./api

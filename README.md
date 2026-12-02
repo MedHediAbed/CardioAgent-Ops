@@ -14,6 +14,7 @@ An end-to-end containerized medical decision platform powered by microservices. 
 
 | Service | URL |
 |---|---|
+| **web UI** | **http://localhost:3000** |
 | api-gateway | http://localhost:8000/docs |
 | audio-engine | http://localhost:8002/docs |
 | rag-engine | http://localhost:8003/docs |
@@ -39,9 +40,9 @@ MLflow is used for two things:
 
 | Family | Model | Input |
 |---|---|---|
-| ML | Random Forest, SVM, XGBoost | 26 features: mean + std of the 13 MFCCs |
-| DL | 1D-CNN | raw signal (5 s at 2 kHz) |
-| DL | 2D-CNN | MFCC matrix (13 × 20) |
+| ML | Random Forest, SVM, XGBoost | 62 features per 5 s window: mean + std of 13 MFCCs, their deltas, 5 spectral descriptors |
+| DL | 1D-CNN | filtered signal (5 s at 2 kHz) |
+| DL | 2D-CNN | MFCC matrix (13 × 251) |
 
 The dataset (`ourdataset/ourdataset/train/{normal,abnormal}`, not in git) is
 evaluated with **3-fold cross-validation**: each fold trains on 66% of the
@@ -51,11 +52,13 @@ model is never tested on a patient it was trained on.
 
 ```bash
 docker compose up -d mlflow
-docker compose run --rm audio-engine python train.py data --promote
+docker compose run --rm audio-engine python train.py data
+docker compose run --rm audio-engine python select_model.py --promote
 # quick test: --models svm cnn_1d --epochs 2
 ```
 Without Docker: `cd audio-engine && pip install -r requirements.txt`, then
-`MLFLOW_TRACKING_URI=http://localhost:5000 python train.py ../ourdataset/ourdataset/train --promote`.
+`MLFLOW_TRACKING_URI=http://localhost:5000 python train.py ../ourdataset/ourdataset/train`, then
+`python select_model.py --promote`.
 
 In MLflow, the `comparison` run contains one child run per model, with the
 metrics of every fold and their mean/std (`macc`, `sensitivity`,
@@ -81,8 +84,24 @@ latency and token counts. Traces are tagged with `prompt_version`,
 `llm_model` and the audio model version that made the prediction.
 
 ## Analyze a recording
+
+**Web UI** (http://localhost:3000, service `frontend` in [frontend/](frontend/)):
+
+- **Analyze** - upload a `.wav` (drag and drop), listen to it, add patient information, get the
+  verdict, the probability of "abnormal", the probability of every 5 s window, and the clinical
+  note written by the agent (LLM + ESC guidelines) with its sources. If the LLM is not running,
+  the prediction is still shown. *Print* gives a clean page with the result.
+- **Model & benchmark** - the production model (from the MLflow registry) and the full benchmark
+  report of the 5 models ([audio-engine/benchmark/results/report.md](audio-engine/benchmark/results/report.md)).
+- **System** - state of the audio-engine (model loaded?) and of the agent-orchestrator (LLM, RAG).
+
+The UI only talks to the api-gateway (nginx proxies `/api/` to it). Port: `FRONTEND_PORT` (default 3000).
+
+**API:**
 ```bash
 curl -X POST http://localhost:8000/analyze_pcg \
   -F "file=@audio-engine/test.wav" \
   -F "patient=65 year old man, shortness of breath on exertion"
 ```
+
+`with_report=false` skips the clinical note. `GET /status` and `GET /model` give the state of the services and the production model.

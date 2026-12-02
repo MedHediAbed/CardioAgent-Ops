@@ -103,7 +103,8 @@ async def analyze_audio(file: UploadFile = File(...)):
         except Exception as error:
             raise HTTPException(
                 status_code=422,
-                detail=f"Cannot read the recording: {str(error)}"
+                detail="Cannot read the recording: "
+                       + (str(error) if isinstance(error, ValueError) else "not a valid WAV file")
             )
 
         # Classify with the model from the MLflow registry
