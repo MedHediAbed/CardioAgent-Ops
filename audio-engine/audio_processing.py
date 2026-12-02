@@ -1,5 +1,14 @@
+import os
+import tempfile
+from pathlib import Path
+
+# Numba must not try to write caches into a read-only site-packages directory.
+os.environ.setdefault("NUMBA_CACHE_DIR", str(Path(tempfile.gettempdir()) / "cardioagent-numba"))
+
 import numpy as np
 import librosa
+import soundfile as sf
+from librosa.util.exceptions import ParameterError
 
 
 TARGET_SAMPLE_RATE = 2000
@@ -12,12 +21,20 @@ def load_audio(file_path: str):
     Load an audio file and resample it to 2000 Hz.
     """
 
-    signal, sample_rate = librosa.load(
-        file_path,
-        sr=TARGET_SAMPLE_RATE,
-        mono=True
-    )
+    with sf.SoundFile(file_path) as source:
+        if source.format not in {"WAV", "WAVEX", "RF64"}:
+            raise ValueError("Only WAV audio is supported")
+        if source.frames == 0 or source.channels > 8 or source.frames / source.samplerate > 300:
+            raise ValueError("WAV must contain audio, at most 8 channels and at most 300 seconds")
+    if hasattr(file_path, "seek"):
+        file_path.seek(0)
+    try:
+        signal, sample_rate = librosa.load(file_path, sr=TARGET_SAMPLE_RATE, mono=True)
+    except ParameterError as exc:
+        raise ValueError("Audio must contain valid finite samples") from exc
 
+    if signal.size == 0 or not np.isfinite(signal).all():
+        raise ValueError("Audio must contain finite samples")
     return signal, sample_rate
 
 
@@ -26,6 +43,8 @@ def normalize_audio(signal: np.ndarray):
     Normalize the signal between -1 and 1.
     """
 
+    if signal.size == 0 or not np.isfinite(signal).all():
+        raise ValueError("Audio must contain finite samples")
     max_value = np.max(np.abs(signal))
 
     if max_value == 0:
@@ -90,3 +109,18 @@ def preprocess_audio(file_path: str):
         "sample_rate": sample_rate,
         "mfcc": mfcc
     }
+
+
+def mfcc_to_vector(mfcc: np.ndarray):
+    """Version 1 features: 13 temporal means followed by 13 standard deviations."""
+    if mfcc.ndim != 2 or mfcc.shape[0] != N_MFCC or mfcc.shape[1] == 0:
+        raise ValueError("Expected a nonempty 13-row MFCC matrix")
+    vector = np.concatenate((mfcc.mean(axis=1), mfcc.std(axis=1))).astype(np.float32)
+    if not np.isfinite(vector).all():
+        raise ValueError("Audio features contain non-finite values")
+    return vector
+
+
+def extract_feature_vector(file_path: str):
+    """Shared training and inference entry point; preserves existing preprocessing."""
+    return mfcc_to_vector(preprocess_audio(file_path)["mfcc"])
