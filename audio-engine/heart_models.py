@@ -160,7 +160,15 @@ def train_dl_model(name: str, params: dict, inputs: np.ndarray, labels: np.ndarr
     The trained network is moved back to the CPU, so it can be served without a GPU.
     """
 
+    import gc
+    import time
+
     import torch
+
+    # Start every training (fold or final) with an empty GPU: leftovers of the previous
+    # fold made the 4 GB card spill into shared memory and train 6x slower
+    gc.collect()
+    torch.cuda.empty_cache()
 
     torch.manual_seed(42)
     device = torch_device()
@@ -189,6 +197,7 @@ def train_dl_model(name: str, params: dict, inputs: np.ndarray, labels: np.ndarr
     loss_function = torch.nn.BCEWithLogitsLoss(reduction="none")
 
     for epoch in range(params["epochs"]):
+        epoch_start = time.perf_counter()
         network.train()
         permutation = torch.randperm(len(X), device=X.device)
         total_loss = 0.0
@@ -206,11 +215,14 @@ def train_dl_model(name: str, params: dict, inputs: np.ndarray, labels: np.ndarr
             total_loss += loss.item() * len(batch)
 
         mlflow.log_metric(f"{log_prefix}train_loss", total_loss / len(X), step=epoch)
+        print(f"    {log_prefix}epoch {epoch + 1}/{params['epochs']}: loss {total_loss / len(X):.4f}, "
+              f"{time.perf_counter() - epoch_start:.0f} s, data on {X.device}", flush=True)
 
     network.eval()
     wrapper.estimator = network.cpu()
 
-    del X, y, w
+    del X, y, w, optimizer, scheduler
+    gc.collect()
     torch.cuda.empty_cache()
 
     return wrapper
