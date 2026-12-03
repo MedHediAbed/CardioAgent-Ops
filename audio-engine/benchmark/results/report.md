@@ -1,16 +1,14 @@
 # Heart-sound classification - model benchmark
 
-Generated on 2026-12-02 22:32 from MLflow run `87a74c22d2744def9d73a15cc5bd3ca3` (experiment `heart-sound-classification`) by `benchmark/generate_report.py`.
+Generated on 2026-12-03 00:40 from MLflow run `87a74c22d2744def9d73a15cc5bd3ca3` (experiment `heart-sound-classification`) by `benchmark/generate_report.py`.
 
 ## Summary
 
-> **Partial report:** 2D-CNN still training on the same folds, not included below. The report is regenerated with every model once the training ends.
-
-- 4 classifiers (3 ML, 1 DL) were compared on the **whole dataset**: 3784 recordings (21.22 h of audio), with the same patient-grouped 3-fold cross-validation, the same preprocessing and the same metric.
-- **XGBoost wins** with a source-balanced MAcc of 0.706 ± 0.018 (MAcc 0.771, sensitivity 0.648, specificity 0.893), ahead of SVM (0.689).
+- 5 classifiers (3 ML, 2 DL) were compared on the **whole dataset**: 3784 recordings (21.22 h of audio), with the same patient-grouped 3-fold cross-validation, the same preprocessing and the same metric.
+- **2D-CNN wins** with a source-balanced MAcc of 0.771 ± 0.019 (MAcc 0.802, sensitivity 0.692, specificity 0.911), ahead of XGBoost (0.706).
 - The dataset mixes 8 recording sources (hospitals / stethoscopes) and one of them holds 2/3 of the normal recordings. A first benchmark showed that the models were partly recognizing that source instead of the heart sounds (see *Recording sources*). The models are therefore trained with every (source, label) group weighted equally, and ranked on the **source-balanced MAcc**.
-- After cross-validation, every model was retrained on **100% of the data**; the final XGBoost is served by the audio-engine from the MLflow registry: `heart-sound-classifier@production` = version 2 (XGBoost).
-- Total compute: 24 min of cross-validation + 15 min of final training (ML models on CPU, CNNs on GPU).
+- The model served by the audio-engine (retrained on **100% of the data** after cross-validation) comes from the MLflow registry: `heart-sound-classifier@production` = version 2 (XGBoost).
+- Total compute: 93 min of cross-validation + 15 min of final training (ML models on CPU, CNNs on GPU).
 
 ## Protocol
 
@@ -31,12 +29,13 @@ Generated on 2026-12-02 22:32 from MLflow run `87a74c22d2744def9d73a15cc5bd3ca3`
 
 | Rank | Model | Family | MAcc (balanced) | MAcc | Sensitivity | Specificity | Accuracy | F1 | ROC-AUC | CV time (min) |
 |---|---|---|---|---|---|---|---|---|---|---|
-| 1 | **XGBoost** | ML | 0.706 ± 0.018 | 0.771 ± 0.007 | 0.648 ± 0.023 | 0.893 ± 0.010 | 0.837 ± 0.003 | 0.644 ± 0.005 | 0.890 ± 0.003 | 0.3 |
-| 2 | SVM | ML | 0.689 ± 0.016 | 0.787 ± 0.010 | 0.647 ± 0.028 | 0.926 ± 0.009 | 0.863 ± 0.004 | 0.681 ± 0.011 | 0.919 ± 0.003 | 12.3 |
-| 3 | Random Forest | ML | 0.677 ± 0.025 | 0.765 ± 0.011 | 0.582 ± 0.029 | 0.948 ± 0.008 | 0.865 ± 0.002 | 0.661 ± 0.013 | 0.913 ± 0.007 | 0.7 |
-| 4 | 1D-CNN | DL | 0.652 ± 0.014 | 0.774 ± 0.011 | 0.711 ± 0.016 | 0.837 ± 0.013 | 0.809 ± 0.011 | 0.628 ± 0.017 | 0.853 ± 0.020 | 11.0 |
+| 1 | **2D-CNN** | DL | 0.771 ± 0.019 | 0.802 ± 0.005 | 0.692 ± 0.012 | 0.911 ± 0.017 | 0.861 ± 0.011 | 0.694 ± 0.015 | 0.912 ± 0.007 | 69.0 |
+| 2 | XGBoost | ML | 0.706 ± 0.018 | 0.771 ± 0.007 | 0.648 ± 0.023 | 0.893 ± 0.010 | 0.837 ± 0.003 | 0.644 ± 0.005 | 0.890 ± 0.003 | 0.3 |
+| 3 | SVM | ML | 0.689 ± 0.016 | 0.787 ± 0.010 | 0.647 ± 0.028 | 0.926 ± 0.009 | 0.863 ± 0.004 | 0.681 ± 0.011 | 0.919 ± 0.003 | 12.3 |
+| 4 | Random Forest | ML | 0.677 ± 0.025 | 0.765 ± 0.011 | 0.582 ± 0.029 | 0.948 ± 0.008 | 0.865 ± 0.002 | 0.661 ± 0.013 | 0.913 ± 0.007 | 0.7 |
+| 5 | 1D-CNN | DL | 0.652 ± 0.014 | 0.774 ± 0.011 | 0.711 ± 0.016 | 0.837 ± 0.013 | 0.809 ± 0.011 | 0.628 ± 0.017 | 0.853 ± 0.020 | 11.0 |
 
-**Best model: XGBoost** (balanced MAcc 0.706 ± 0.018). Registry `heart-sound-classifier@production`: version 2 (XGBoost).
+**Best model: 2D-CNN** (balanced MAcc 0.771 ± 0.019). Registry `heart-sound-classifier@production`: version 2 (XGBoost).
 
 ![Table](benchmark_table.png)
 
@@ -48,6 +47,7 @@ Generated on 2026-12-02 22:32 from MLflow run `87a74c22d2744def9d73a15cc5bd3ca3`
 
 | Model | Fold 1 | Fold 2 | Fold 3 | Mean ± std |
 |---|---|---|---|---|
+| 2D-CNN | 0.782 | 0.787 | 0.744 | 0.771 ± 0.019 |
 | XGBoost | 0.692 | 0.694 | 0.731 | 0.706 ± 0.018 |
 | SVM | 0.675 | 0.681 | 0.712 | 0.689 ± 0.016 |
 | Random Forest | 0.664 | 0.656 | 0.711 | 0.677 ± 0.025 |
@@ -121,6 +121,7 @@ All models are compared at the same threshold (0.5). The ROC-AUC measures the ra
 
 | Model | Device | Cross-validation (3 fits) | Final training (all data) |
 |---|---|---|---|
+| 2D-CNN | GPU (CUDA) | 69.0 min | - |
 | XGBoost | CPU | 0.3 min | 0.2 min |
 | SVM | CPU | 12.3 min | 8.4 min |
 | Random Forest | CPU | 0.7 min | 0.3 min |
@@ -130,6 +131,7 @@ All models are compared at the same threshold (0.5). The ROC-AUC measures the ra
 
 | Model | Parameters | MLflow run |
 |---|---|---|
+| 2D-CNN | batch_size=64, epochs=25, learning_rate=0.001, weight_decay=0.0001 | `6af5c98d626d4cd381435c5a0f1f485e` |
 | XGBoost | learning_rate=0.05, max_depth=4, n_estimators=300 | `038be645421e44748fbdffc53cdf5d42` |
 | SVM | C=10.0, gamma=scale | `21ae9d47e1c04e02923ffb0ae108dc21` |
 | Random Forest | max_depth=None, n_estimators=300 | `a5527555a8714808b0bacd5fcdb7326b` |
