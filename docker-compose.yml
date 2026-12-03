@@ -90,42 +90,26 @@ services:
       - "${ORCHESTRATOR_PORT:-8004}:8000"
     environment:
       RAG_URL: http://rag-engine:8000
-      OLLAMA_URL: http://llm:11434
-      LLM_MODEL: ${LLM_MODEL:-llama3.2:3b}
       TOP_K: ${TOP_K:-4}
       MLFLOW_TRACKING_URI: http://mlflow:5000
+      # LLM through an API (no local LLM / fine-tuning service): settings in .env, see .env.example
+      LLM_PROVIDER: ${LLM_PROVIDER:-openai}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_REASONING_EFFORT: ${LLM_REASONING_EFFORT:-}
+      LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-2048}
     depends_on:
       - rag-engine
-      - llm
       - mlflow
-    networks:
-      - cardio-net
-
-  # Local LLM (Ollama). Replace LLM_MODEL by the fine-tuned model once it exists.
-  llm:
-    image: ollama/ollama:${OLLAMA_VERSION:-latest}
-    ports:
-      - "${OLLAMA_PORT:-11434}:11434"
-    volumes:
-      - ollama-data:/root/.ollama
-    networks:
-      - cardio-net
-
-  # Downloads LLM_MODEL into the llm volume, then exits (instant once cached)
-  llm-pull:
-    image: ollama/ollama:${OLLAMA_VERSION:-latest}
-    environment:
-      OLLAMA_HOST: http://llm:11434
-    entrypoint: ["ollama", "pull", "${LLM_MODEL:-llama3.2:3b}"]
-    depends_on:
-      - llm
-    restart: on-failure
     networks:
       - cardio-net
 
   # Tracking server, experiments, model registry, LLM traces (see mlflow-server/)
   mlflow:
-    build: ./mlflow-server
+    build:
+      context: ./mlflow-server
+      dockerfile: Dockerfile
     ports:
       - "${MLFLOW_PORT:-5000}:5000"
     volumes:
@@ -136,7 +120,6 @@ services:
 
 volumes:
   qdrant-data:
-  ollama-data:
 
 networks:
   cardio-net:

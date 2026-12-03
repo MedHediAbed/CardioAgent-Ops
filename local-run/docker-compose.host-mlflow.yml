@@ -1,0 +1,10 @@
+# Added by run.bat only when an MLflow server is already running on the PC (port 5000),
+# e.g. during a training: the containers use it instead of starting the mlflow container.
+services:
+  audio-engine:
+    environment:
+      MLFLOW_TRACKING_URI: http://host.docker.internal:5000
+
+  agent-orchestrator:
+    environment:
+      MLFLOW_TRACKING_URI: http://host.docker.internal:5000
