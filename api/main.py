@@ -58,7 +58,7 @@ async def platform_status():
 
     # The orchestrator answers /health even when the LLM or the RAG is down
     if orchestrator["ok"] and isinstance(orchestrator["detail"], dict):
-        orchestrator["ok"] = orchestrator["detail"].get("status") == "healthy"
+        orchestrator["ok"] = orchestrator["detail"].get("status") in ("healthy", "ok")
 
     return {
         "api_gateway": {"reachable": True, "ok": True},

@@ -224,11 +224,40 @@ function windowChart(probabilities, threshold, duration) {
   </svg>`;
 }
 
+// Report of the multi-agent orchestrator (analyst -> RAG cardiologist -> auditor)
+function renderAgentReport(report) {
+  const list = items => (items || []).length ? `<ul>${items.map(i => `<li>${escapeHtml(i)}</li>`).join("")}</ul>` : "";
+  const { analyst, cardiologist, audit } = report;
+  const verdicts = { approved: "Approved", needs_review: "Needs review", rejected: "Rejected" };
+  const severityClass = analyst.severity === "high" ? "abnormal" : analyst.severity === "low" ? "normal" : "";
+  const citations = (cardiologist.citations || []).map((c, i) => `<details class="passage">
+      <summary>[${i + 1}] ${escapeHtml(c.source)}${c.score != null ? ` · relevance ${Number(c.score).toFixed(2)}` : ""}</summary>
+      <p>${escapeHtml(c.excerpt)}</p></details>`).join("");
+
+  return `<article class="markdown">
+      <h3>Findings <span class="badge ${severityClass}" style="font-size:0.75em">severity: ${escapeHtml(analyst.severity)}</span></h3>
+      <p>${escapeHtml(analyst.summary)}</p>
+      ${list(analyst.key_findings)}
+      <h3>Assessment</h3>
+      <p>${escapeHtml(cardiologist.assessment)}</p>
+      <h3>Recommendations</h3>
+      ${list(cardiologist.recommendations)}
+      <h3>Quality check</h3>
+      <p><strong>${escapeHtml(verdicts[audit.verdict] ?? audit.verdict)}</strong>
+         · ${audit.is_grounded ? "grounded in the ESC guidelines" : "not grounded in the ESC guidelines"}</p>
+      ${list(audit.issues)}
+    </article>
+    ${citations ? `<h3 style="margin-top:16px">ESC guideline excerpts used</h3>${citations}` : `<div class="notice">No ESC guideline excerpt was found for this case.</div>`}
+    ${report.disclaimer ? `<p class="muted" style="margin-top:12px">${escapeHtml(report.disclaimer)}</p>` : ""}`;
+}
+
 function renderNote(result, withReport) {
   if (!withReport) return `<p class="muted">Not requested (tick "Write the clinical note" to get one).</p>`;
   if (!result.report) return `<div class="notice">The clinical note is not available: ${escapeHtml(result.report_error)}.<br>The prediction above is still valid.</div>`;
 
   const report = result.report;
+  if (report.analyst) return renderAgentReport(report);
+
   const passages = (report.passages || []).map(p => `<details class="passage">
       <summary>${escapeHtml(p.source)}, p. ${escapeHtml(p.page)}${p.score != null ? ` · relevance ${Number(p.score).toFixed(2)}` : ""}</summary>
       <p>${escapeHtml(p.text)}</p></details>`).join("");
