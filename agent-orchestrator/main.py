@@ -38,6 +38,7 @@ def log_inference(request: AnalysisRequest, report: FinalReport, latency_s: floa
                     "audio_model": str(request.audio.model_name),
                     "audio_model_version": str(request.audio.version),
                     "audio_run_id": str(request.audio.run_id),
+                    "llm_provider": config.LLM_PROVIDER,
                     "llm_model": config.LLM_MODEL,
                     "audit_verdict": report.audit.verdict,
                     "severity": report.analyst.severity,
@@ -62,7 +63,13 @@ def root():
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "agent-orchestrator"}
+    return {
+        "status": "ok",
+        "service": "agent-orchestrator",
+        "llm_provider": config.LLM_PROVIDER,
+        "llm_model": config.LLM_MODEL,
+        "llm_api_key": "set" if config.LLM_API_KEY else "missing",
+    }
 
 
 @app.post("/report", response_model=FinalReport)

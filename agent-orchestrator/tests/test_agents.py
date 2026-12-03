@@ -71,3 +71,20 @@ def test_approved_requires_grounding():
 def test_invalid_probability_rejected():
     with pytest.raises(ValidationError):
         AudioAnalysis(label="normal", probability_abnormal=1.5)
+
+def test_search_uses_english_query_from_analyst(request_abnormal):
+    queries = []
+
+    def llm(system, user, schema):
+        if schema is AnalystOutput:
+            return AnalystOutput(summary="Souffle anormal probable.", severity="high",
+                                 key_findings=["Classe anormale"],
+                                 search_query="heart murmur echocardiography valvular heart disease")
+        return fake_llm(system, user, schema)
+
+    def search(query):
+        queries.append(query)
+        return fake_search(query)
+
+    run_pipeline(request_abnormal, graph=build_graph(llm=llm, search=search))
+    assert queries == ["heart murmur echocardiography valvular heart disease"]

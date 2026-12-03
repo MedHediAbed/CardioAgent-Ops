@@ -123,6 +123,56 @@ def load_model_runs(client: MlflowClient, runs: dict):
     return sorted(results, key=lambda r: r["metrics"]["macc_balanced"], reverse=True)
 
 
+def cv_results_from_folds(client: MlflowClient, name: str, reference: dict, n_folds: int = 3):
+    """
+    Latest run of a model on the same data / folds / preprocessing whose cross-validation
+    finished (every fold scored), even if the final training on the whole dataset did not:
+    mean and std of the per-fold metrics, computed like train.py (np.mean / np.std).
+    """
+
+    experiment = client.get_experiment_by_name(EXPERIMENT_NAME)
+    same_setup = " and ".join(f"tags.{tag} = '{value}'" for tag, value in reference.items())
+    candidates = client.search_runs(
+        [experiment.experiment_id],
+        f"attributes.run_name = '{name}' and {same_setup}",
+        order_by=["attributes.start_time DESC"],
+        max_results=20
+    )
+
+    for run in candidates:
+        def history(metric):
+            points = sorted(client.get_metric_history(run.info.run_id, metric), key=lambda m: m.step)
+            return points
+
+        folds = {metric: history(f"fold_{metric}") for metric in METRICS}
+
+        if any(len(points) != n_folds for points in folds.values()):
+            continue
+
+        metrics = {}
+
+        for metric, points in folds.items():
+            values = [point.value for point in points]
+            metrics[metric] = float(np.mean(values))
+            metrics[f"{metric}_std"] = float(np.std(values))
+
+        metrics["cv_time_s"] = (folds["macc_balanced"][-1].timestamp - run.info.start_time) / 1000
+
+        return {
+            "name": name,
+            "run_id": run.info.run_id,
+            "parent_id": run.data.tags.get("mlflow.parentRunId"),
+            "metrics": metrics,
+            "params": run.data.params,
+            "fingerprints": {tag: run.data.tags[tag] for tag in ("data_sha", "folds_sha", "preprocessing_sha")},
+            "fold_macc": [point.value for point in folds["macc_balanced"]],
+            "train_loss": [],
+            "oof": None
+        }
+
+    return None
+
+
 # ---------------------------------------------------------------- table
 
 def build_table(results: list[dict]):
@@ -325,8 +375,10 @@ def plot_sensitivity_specificity(results: list[dict], path: Path):
                     xerr=metrics.get("specificity_std", 0), yerr=metrics.get("sensitivity_std", 0),
                     fmt="o", color=color, markersize=10, markeredgecolor=SURFACE, markeredgewidth=2,
                     ecolor=color, elinewidth=1, capsize=3)
+        # SVM sits next to XGBoost: its label goes below the point
+        offset = (8, -14) if result["name"] == "svm" else (8, 8)
         ax.annotate(display, (metrics["specificity"], metrics["sensitivity"]),
-                    xytext=(8, 8), textcoords="offset points", fontsize=9)
+                    xytext=offset, textcoords="offset points", fontsize=9)
 
     ax.set_xlim(0.4, 1)
     ax.set_ylim(0.4, 1)
@@ -423,7 +475,9 @@ def source_section(results: list[dict]):
     Specificity / sensitivity of every model in every recording source (out-of-fold).
     """
 
-    if "source" not in results[0]["oof"].columns:
+    results = [r for r in results if r["oof"] is not None]
+
+    if not results or "source" not in results[0]["oof"].columns:
         return []
 
     sources = sorted(results[0]["oof"]["source"].unique())
@@ -495,8 +549,8 @@ def write_report(parent, results: list[dict], table: pd.DataFrame, figures: dict
         "recordings. A first benchmark showed that the models were partly recognizing that source instead of the "
         "heart sounds (see *Recording sources*). The models are therefore trained with every (source, label) group "
         "weighted equally, and ranked on the **source-balanced MAcc**.",
-        f"- After cross-validation, every model was retrained on **100% of the data**; the final {best_name} is served "
-        f"by the audio-engine from the MLflow registry: `{MODEL_NAME}@{MODEL_ALIAS}` = {production_text}.",
+        f"- The model served by the audio-engine (retrained on **100% of the data** after cross-validation) comes from "
+        f"the MLflow registry: `{MODEL_NAME}@{MODEL_ALIAS}` = {production_text}.",
         f"- Total compute: {total_cv_min:.0f} min of cross-validation + {total_final_min:.0f} min of final training "
         "(ML models on CPU, CNNs on GPU).",
         "",
@@ -563,7 +617,7 @@ def write_report(parent, results: list[dict], table: pd.DataFrame, figures: dict
         "|---|---|---|---|---|"
     ]
 
-    for result in results:
+    for result in (r for r in results if r["oof"] is not None):
         counts = oof_counts(result["oof"])
         lines.append(f"| {MODELS[result['name']][0]} | {counts['tp']} | {counts['fn']} | {counts['fp']} | {counts['tn']} |")
 
@@ -586,7 +640,7 @@ def write_report(parent, results: list[dict], table: pd.DataFrame, figures: dict
         "|---|---|---|---|---|"
     ]
 
-    for result in results:
+    for result in (r for r in results if r["oof"] is not None):
         threshold, macc = best_oof_threshold(result["oof"])
         lines.append(f"| {MODELS[result['name']][0]} | {result['metrics']['macc']:.3f} | {result['metrics']['roc_auc']:.3f} "
                      f"| {threshold:.2f} | {macc:.3f} |")
@@ -605,8 +659,9 @@ def write_report(parent, results: list[dict], table: pd.DataFrame, figures: dict
 
     for result in results:
         device = "CPU" if MODELS[result["name"]][1] == "ML" else "GPU (CUDA)"
+        final_s = result["metrics"].get("final_train_time_s")
         lines.append(f"| {MODELS[result['name']][0]} | {device} | {result['metrics'].get('cv_time_s', 0) / 60:.1f} min "
-                     f"| {result['metrics'].get('final_train_time_s', 0) / 60:.1f} min |")
+                     f"| {f'{final_s / 60:.1f} min' if final_s is not None else '-'} |")
 
     lines += ["", "## Hyper-parameters", "", "| Model | Parameters | MLflow run |", "|---|---|---|"]
 
@@ -660,13 +715,25 @@ def main():
     parser.add_argument("--allow-missing", action="store_true", help="Report the models already trained")
     args = parser.parse_args()
 
+    results = load_model_runs(client, runs)
+
+    for name in list(missing):
+        result = cv_results_from_folds(client, name, reference)
+
+        if result is not None:
+            results.append(result)
+            missing.remove(name)
+
     if missing and not args.allow_missing:
         raise SystemExit(f"Not trained yet on the same data/folds/preprocessing: {', '.join(missing)}")
 
-    results = load_model_runs(client, runs)
+    results.sort(key=lambda r: r["metrics"]["macc_balanced"], reverse=True)
 
     # The protocol parameters are on the "comparison" parent run (same for every model)
-    parent = client.get_run(results[0]["parent_id"])
+    completed = next((r for r in results if r["oof"] is not None), None)
+    if completed is None:
+        raise SystemExit("No completed run with out-of-fold predictions is available")
+    parent = client.get_run(completed["parent_id"])
 
     RESULTS_DIR.mkdir(exist_ok=True)
 

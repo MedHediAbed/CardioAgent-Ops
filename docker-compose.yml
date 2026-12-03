@@ -90,7 +90,14 @@ services:
     environment:
       RAG_URL: http://rag-engine:8000
       OLLAMA_URL: http://llm:11434
-      LLM_MODEL: ${LLM_MODEL:-llama3.2:3b}
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-llama3.2:3b}
+      LLM_PROVIDER: ${LLM_PROVIDER:-ollama}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      LLM_MODEL: ${LLM_MODEL:-}
+      LLM_BASE_URL: ${LLM_BASE_URL:-}
+      LLM_REASONING_EFFORT: ${LLM_REASONING_EFFORT:-}
+      LLM_MAX_TOKENS: ${LLM_MAX_TOKENS:-2048}
+      LLM_RATE_LIMIT_WAIT_S: ${LLM_RATE_LIMIT_WAIT_S:-60}
       TOP_K: ${TOP_K:-4}
       MLFLOW_TRACKING_URI: http://mlflow:5000
     depends_on:
@@ -113,7 +120,7 @@ services:
     image: ollama/ollama:${OLLAMA_VERSION:-latest}
     environment:
       OLLAMA_HOST: http://llm:11434
-    entrypoint: ["ollama", "pull", "${LLM_MODEL:-llama3.2:3b}"]
+    entrypoint: ["ollama", "pull", "${OLLAMA_MODEL:-llama3.2:3b}"]
     depends_on:
       - llm
     restart: on-failure

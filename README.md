@@ -1,4 +1,21 @@
 # CardioAgent-Ops
+## LLM provider configuration
+
+The default remains local Ollama. Set `OLLAMA_MODEL` to choose its model and
+use `LLM_PROVIDER=ollama`; `llm-pull` downloads that model. `run.bat` starts the
+local services on Windows and `run.bat logs` / `run.bat stop` manage them.
+Set `USE_HOST_MLFLOW=1` in the shell before running it to explicitly reuse an
+MLflow server on the host instead of starting the Compose MLflow service.
+
+The orchestrator can also use Anthropic or an OpenAI-compatible API. To opt in,
+copy `.env.example` to `.env` and set `LLM_PROVIDER`, `LLM_API_KEY`, and
+`LLM_MODEL`; set `LLM_BASE_URL` for a compatible third-party endpoint. The
+`.env` file is ignored by Git. External providers receive the prompts, including
+the patient context and retrieved passages, so only send data you are authorized
+to share. Choosing an external API does not implement the locally fine-tuned LLM
+required by the project brief. The Windows launcher keeps the local Ollama
+containers available even when an external provider is selected.
+
 ## Web interface
 
 After starting the platform with `docker compose up --build -d`, open

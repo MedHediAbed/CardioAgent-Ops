@@ -50,7 +50,9 @@ def build_graph(llm=chat_structured, search=search_guidelines):
 
     def cardiologist(state: GraphState) -> dict:
         analysis = state["analysis"]
-        query = f"{analysis.summary} {' '.join(analysis.key_findings)}"
+        # Requête anglaise écrite par l'analyste (documents et embeddings en anglais) ;
+        # à défaut, l'ancien comportement
+        query = analysis.search_query.strip() or f"{analysis.summary} {' '.join(analysis.key_findings)}"
         citations = search(query)
         user = prompts.CARDIOLOGIST_USER.format(
             analysis=analysis.model_dump_json(indent=2),

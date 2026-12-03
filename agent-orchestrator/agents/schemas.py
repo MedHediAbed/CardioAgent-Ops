@@ -29,6 +29,13 @@ class AnalystOutput(BaseModel):
     summary: str = Field(min_length=10)
     severity: Literal["low", "moderate", "high"]
     key_findings: list[str] = Field(min_length=1)
+    # Les recommandations ESC et le modèle d'embeddings sont en anglais : une requête
+    # en français ramène des extraits hors sujet (bibliographie, sommaires...)
+    search_query: str = Field(
+        default="",
+        description="Requête de recherche EN ANGLAIS (10 à 20 mots-clés cliniques) pour "
+                    "retrouver dans les recommandations ESC les examens et la prise en charge adaptés",
+    )
 
 
 # ---------- Agent 2 : Cardiologue RAG ----------
